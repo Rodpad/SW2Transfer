@@ -69,7 +69,10 @@ std::string headString(int code, const std::string& type, int64_t len, bool keep
   out += "Content-Type: " + type + "\r\nContent-Length: " + std::to_string(len) + "\r\n";
   // No Access-Control-Allow-Origin: only the page served from here (and
   // non-browser clients) may use the API, not other websites.
-  out += "Accept-Ranges: bytes\r\nCache-Control: no-store\r\n";
+  // no-cache, not no-store: Chrome fails every request ("Failed to fetch") once a page has had about 16,384
+  // no-store responses (2 MB upload chunks and the status the page asks for every second), which stopped web
+  // page uploads of extra large files partway.
+  out += "Accept-Ranges: bytes\r\nCache-Control: no-cache\r\n";
   out += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   return out + extra + "\r\n";
 }

@@ -248,6 +248,10 @@ void diskStart(int n) {
         }
         if (i < 16) diskBusySince[i] = nowSec();
         j->work();
+        // Drop what the job holds (its buffer and file) now: a buffer abandoned mid-write (its connection closed
+        // early) points at its job, and the job's captures point back, so neither would ever be freed and the file
+        // would stay open for good (the Switch then refuses to delete it: 2002-0007).
+        j->work = nullptr;
         if (i < 16) diskBusySince[i] = 0;
         j->done.store(true, std::memory_order_release);
       }
