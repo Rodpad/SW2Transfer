@@ -1,6 +1,10 @@
 #include "net.h"
 #include "ops.h"
 #include <set>
+#include <new>
+#ifdef __SWITCH__
+#include <malloc.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -247,7 +251,7 @@ void diskStart(int n) {
           j = diskQueue.front(); diskQueue.pop_front();
         }
         if (i < 16) diskBusySince[i] = nowSec();
-        j->work();
+        try { j->work(); } catch (const std::bad_alloc&) { logf("out of memory in an SD card job (%s)", memoryReport().c_str()); }
         // Drop what the job holds (its buffer and file) now: a buffer abandoned mid-write (its connection closed
         // early) points at its job, and the job's captures point back, so neither would ever be freed and the file
         // would stay open for good (the Switch then refuses to delete it: 2002-0007).
@@ -273,22 +277,83 @@ JobRef diskSubmit(std::function<void()> work) {
 }
 
 // ------------------------------------------------------------------ pump
+// Buffers. The app allocates them as needed and keeps up to POOL_MAX spare.
+// The plugin's heap is small (its socket pool comes out of it too), and after
+// a day of 1 MB allocations coming and going it can be too fragmented for the
+// next one: an allocation that failed ended the process without a word. So
+// the plugin allocates its buffers once, when it starts, keeps every one, and
+// never allocates more than it has: a connection that finds none free waits
+// for one. In both, a buffer that can't be allocated means waiting, not dying.
 static std::mutex poolMu;
 static std::vector<std::shared_ptr<Buf>> bufPool;  // reused 1 MB buffers
+static std::atomic<int> g_bufLive{0};               // buffers that exist (in the pool or in use)
+static int g_bufCap = 1 << 30;                      // the most there may be (the plugin: what it got at start)
+Buf::Buf() { g_bufLive++; }
+Buf::~Buf() { g_bufLive--; }
+int bufLive() { return g_bufLive; }
+static std::shared_ptr<Buf> newBuf() {
+  try {
+    auto b = std::make_shared<Buf>();
+    b->data.resize(CHUNK);
+    return b;
+  } catch (const std::bad_alloc&) { return nullptr; }
+}
+static bool bufAvailable() {
+  std::lock_guard<std::mutex> lk(poolMu);
+  return !bufPool.empty() || g_bufLive < g_bufCap;
+}
+// nullptr: none free now (try again later).
 static std::shared_ptr<Buf> takeBuf() {
   {
     std::lock_guard<std::mutex> lk(poolMu);
     if (!bufPool.empty()) { auto b = bufPool.back(); bufPool.pop_back(); return b; }
+    if (g_bufLive >= g_bufCap) return nullptr;
   }
-  auto b = std::make_shared<Buf>();
-  b->data.resize(CHUNK);
+  static double lastSaid = 0;
+  auto b = newBuf();
+  if (!b && nowSec() - lastSaid > 60) { lastSaid = nowSec(); logf("out of memory for a 1 MB buffer (%s); transfers wait for one", memoryReport().c_str()); }
   return b;
 }
 static void giveBuf(std::shared_ptr<Buf> b) {
   if (b->job && !b->job->done) return;  // still owned by a disk job; let it go
   b->job.reset(); b->len = b->pos = 0; b->state = Buf::EMPTY;
   std::lock_guard<std::mutex> lk(poolMu);
+#ifdef SW2_PLUGIN
+  bufPool.push_back(b);  // the plugin keeps every buffer it has
+#else
   if (bufPool.size() < SW2_POOL_MAX) bufPool.push_back(b);
+#endif
+}
+#ifdef SW2_PLUGIN
+// All the buffers the connections can use at once (MAX_CONNECTIONS x NBUF),
+// leaving RESERVE of the heap for everything else; fewer if the heap is short.
+static void bufPreallocate() {
+  static const size_t RESERVE = 6u << 20;
+  void* keep = malloc(RESERVE);  // held while allocating, so the buffers can't take it
+  std::lock_guard<std::mutex> lk(poolMu);
+  if (!bufPool.empty() || g_bufLive) return;
+#ifdef SW2_BUF_WANT
+  int want = SW2_BUF_WANT;  // (tests)
+#else
+  int want = MAX_CONNECTIONS * NBUF;
+#endif
+  while (keep && g_bufLive < want) { auto b = newBuf(); if (!b) break; bufPool.push_back(b); }
+  free(keep);
+  g_bufCap = std::max(1, (int)g_bufLive);
+  logf("buffers: %d of %d (1 MB each), %s", (int)g_bufLive, want, memoryReport().c_str());
+}
+#endif
+std::string memoryReport() {
+  char b[160];
+#ifndef __SWITCH__
+  snprintf(b, sizeof b, "%d buffer(s)", (int)g_bufLive);
+  return b;
+#else
+  struct mallinfo mi = mallinfo();
+  snprintf(b, sizeof b, "heap %d KB in use, %d KB free in %d piece(s), %d buffer(s)", (int)(mi.uordblks >> 10),
+           (int)(mi.fordblks >> 10), (int)mi.ordblks, (int)g_bufLive);
+  return b;
+#endif
 }
 
 void Pump::reset() {
@@ -309,7 +374,9 @@ void Pump::sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st) {
 void Pump::recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre, size_t preLen) {
   reset(); mode = RECV_FILE; file = f; stat = st; nextOff = off; remaining = len; srcEnd = len == 0;
   if (pre && preLen && !srcEnd) {
-    auto b = takeBuf(); b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0;
+    auto b = takeBuf();
+    if (!b) { failed = true; error = "no buffer free (out of memory)"; return; }
+    b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0;
     q.push_back(b);
     size_t n = std::min<size_t>(preLen, CHUNK);
     if (remaining >= 0 && (int64_t)n > remaining) n = (size_t)remaining;
@@ -343,6 +410,7 @@ void Pump::tick() {
     while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { giveBuf(q.front()); q.pop_front(); }
     while (!failed && !srcEnd && remaining > 0 && q.size() < NBUF) {
       auto b = takeBuf();
+      if (!b) break;  // none free: the next tick tries again
       size_t n = (size_t)std::min<int64_t>(CHUNK, remaining);
       b->fileOff = nextOff; b->len = n; b->state = Buf::DISK;
       std::shared_ptr<Buf> bb = b; vfs::FileRef ff = file;
@@ -372,7 +440,7 @@ short Pump::events() const {
     case RECV_FILE:
       if (srcEnd) return 0;
       if (!q.empty() && q.back()->state == Buf::FILLING) return POLLIN;
-      return q.size() < NBUF ? POLLIN : 0;
+      return q.size() < NBUF && bufAvailable() ? POLLIN : 0;
     default: return 0;
   }
 }
@@ -382,7 +450,11 @@ void Pump::onReadable(int fd) {
   for (int round = 0; round < 8; round++) {
     std::shared_ptr<Buf> b;
     if (!q.empty() && q.back()->state == Buf::FILLING) b = q.back();
-    else if (q.size() < NBUF) { b = takeBuf(); b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0; q.push_back(b); }
+    else if (q.size() < NBUF) {
+      b = takeBuf();
+      if (!b) return;  // none free: wait (events() stops asking until there is one)
+      b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0; q.push_back(b);
+    }
     else return;
     size_t cap = CHUNK - b->len;
     if (remaining >= 0 && (int64_t)cap > remaining) cap = (size_t)remaining;
@@ -592,9 +664,15 @@ static void netLoop(NetThread* t, int index) {
     size_t k = 0;
     for (size_t i = 0; i < t->conns.size(); i++) {
       Conn* c = t->conns[i].get();
-      if (counts[i]) c->handle(&pfds[k], counts[i]);
+      try {
+        if (counts[i]) c->handle(&pfds[k], counts[i]);
+        if (!c->dead) c->tick();
+      } catch (const std::bad_alloc&) {
+        // Out of memory: close this connection, keep the server.
+        c->dead = true;
+        logf("out of memory: closed a connection (%s)", memoryReport().c_str());
+      }
       k += counts[i];
-      if (!c->dead) c->tick();
     }
     for (size_t i = 0; i < t->conns.size();) {
       if (t->conns[i]->dead) {
@@ -626,6 +704,9 @@ bool serverStart(const ServerConfig& cfg, ConnFactory http, std::string& err, Co
   PSTEP("start: starting %d disk threads", cfg.diskThreads);
   diskStart(cfg.diskThreads);
   PSTEP("start: disk threads started");
+#ifdef SW2_PLUGIN
+  bufPreallocate();
+#endif
   netQuit = false;
   for (int i = 0; i < cfg.netThreads; i++) threads.push_back(new NetThread());
   auto l2 = new Listener(); l2->fd = fHttp; l2->make = http; l2->port = cfg.httpPort;
@@ -669,10 +750,16 @@ static void watchdogLoop() {
   int64_t lastBytes = -1; double lastMove = nowSec(), lastReport = 0;
   int driftSeen = 0, driftCount = 0, driftLive = -1;
   bool troubled = false;
+#ifdef SW2_PLUGIN
+  double lastMem = nowSec();
+#endif
   while (!watchdogQuit) {
     for (int i = 0; i < 20 && !watchdogQuit; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // 2 s
     if (watchdogQuit) break;
     double now = nowSec();
+#ifdef SW2_PLUGIN
+    if (now - lastMem >= 600) { lastMem = now; logf("memory: %s", memoryReport().c_str()); }
+#endif
     int64_t bytes = g_bytesUp + g_bytesDown;
     if (bytes != lastBytes) { lastBytes = bytes; lastMove = now; }
     std::vector<std::string> problems;

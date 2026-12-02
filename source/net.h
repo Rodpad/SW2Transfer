@@ -130,7 +130,11 @@ JobRef diskSubmit(std::function<void()> work);
 #define SW2_MAX_TRANSFERS 8
 #endif
 enum { CHUNK = SW2_CHUNK, NBUF = SW2_NBUF };
+// Buffers: how many exist, and memory use for the log.
+int bufLive();
+std::string memoryReport();
 struct Buf {
+  Buf(); ~Buf();         // counted (bufLive)
   std::vector<char> data;
   size_t len = 0, pos = 0;
   int64_t fileOff = 0;
