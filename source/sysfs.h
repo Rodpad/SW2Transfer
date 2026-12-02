@@ -19,6 +19,7 @@
 // <dir>/nand and <dir>/gamecard in their place, read-only.
 #pragma once
 #include "vfs.h"
+#include <stdint.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +32,13 @@ std::vector<Source> sources();                         // empty where there are 
 // Background plugin: keeps a copy of the FS root kaiHEN's bootstrap handed
 // over, before libnx makes it the shared session (call before fsInitialize).
 void captureRoot();
+// The background plugin has no HEN session of its own (kaiHEN gives one only
+// to programs hbloader starts). The app, which has one, hands copies of HEN's
+// fs session and loader root to the plugin through the plugin's IPC service
+// (published through HEN); the plugin keeps them until the console restarts.
+// handoverToPlugin: in the app; adoptHen: in the plugin (takes the handles).
+bool handoverToPlugin(std::string& said);
+void adoptHen(uint32_t fsSession, uint32_t loaderRoot);  // Handles; INVALID_HANDLE (0) for none
 vfs::Kind stat(const std::string& path, int64_t* size);
 int64_t modifiedTime(const std::string& path);         // POSIX seconds, 0 if unknown
 bool list(const std::string& path, std::vector<vfs::Entry>& out, std::string& err);

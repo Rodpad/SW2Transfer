@@ -229,7 +229,16 @@ static Result ldrOpenCode(Service* ldr, u64 id, u32 attr, FsFileSystem* out) {
 }
 // Another clone of HEN's FS session, for requests that may get a session
 // closed (the shared one above serves the system titles and NAND).
+static bool henHanded = false;  // henFs came from the app (the background plugin)
 static Result henFsClone(Service* out) {
+  if (henHanded) {
+    // A copy of the session the app handed over: the same object, so HEN's
+    // permissions (never SetCurrentProcess on it: that would change HEN's).
+    Handle c = INVALID_HANDLE;
+    Result rc = cmifCloneCurrentObject(henFs.session, &c);
+    if (R_SUCCEEDED(rc)) serviceCreate(out, c);
+    return rc;
+  }
   Service ro{}, hen{};
   const char* from;
   Result rc = roSession(&ro, &from);
@@ -1093,10 +1102,69 @@ std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
   return nullptr;
 }
 
+// ---------------------------------------------------------------- handover
+void adoptHen(Handle fs, Handle ldr) {
+  std::lock_guard<std::recursive_mutex> lk(mu);
+  henTried = true;
+  if (fs != INVALID_HANDLE) {
+    if (haveHenFs) serviceClose(&henFs);
+    serviceCreate(&henFs, fs);
+    haveHenFs = henHanded = true;
+  }
+  if (ldr != INVALID_HANDLE) {
+    if (haveLdr) serviceClose(&henLdr);
+    serviceCreate(&henLdr, ldr);
+    haveLdr = true;
+  }
+  // What failed without them is tried again.
+  nandRc = 0;
+  for (int i = 0; i < NPARTS; i++) cardRc[i] = 0;
+  cardRoute = -1;
+  mountFailed.clear();
+  probe("HEN sessions handed over by the app: fs %s, loader %s\n\n", fs != INVALID_HANDLE ? "OK" : "none", ldr != INVALID_HANDLE ? "OK" : "none");
+  logf("HEN sessions handed over by the app: fs %s, loader %s", fs != INVALID_HANDLE ? "OK" : "none", ldr != INVALID_HANDLE ? "OK" : "none");
+}
+
+bool handoverToPlugin(std::string& said) {
+  Service ro{}, hen{};
+  const char* from;
+  Result rc = roSession(&ro, &from);
+  if (R_SUCCEEDED(rc)) { rc = kaihenOpenHomebrewSession(&ro, &hen); serviceClose(&ro); }
+  if (R_FAILED(rc)) { said = "no HEN session: " + rcStr(rc); return false; }
+  u32 n = 0;
+  henGetPluginCount(&hen, &n);
+  HenPluginName name{};
+  bool found = false;
+  for (u32 i = 0; i < n && !found; i++) {
+    HenPluginName nm{};
+    if (R_SUCCEEDED(henGetPluginName(&hen, i, &nm)) && strstr(nm.name, "sw2transfer")) { name = nm; found = true; }
+  }
+  if (!found) { serviceClose(&hen); said = "the background plugin isn't listed by HEN (" + std::to_string(n) + " plugin(s) are)"; return false; }
+  Service plug{};
+  rc = henOpenPlugin(&hen, &name, &plug);
+  if (R_FAILED(rc)) { serviceClose(&hen); said = "can't open the plugin: " + rcStr(rc); return false; }
+  Handle fsH = INVALID_HANDLE, ldrH = INVALID_HANDLE;
+  Result frc = henGetFilesystemRoot(&hen, &fsH);
+  Result lrc = serviceDispatch(&hen, HEN_GET_LOADER_ROOT, .out_handle_attrs = {SfOutHandleAttr_HipcCopy}, .out_handles = &ldrH);
+  serviceClose(&hen);
+  if (R_FAILED(frc)) { serviceClose(&plug); said = "no HEN fs session to give: " + rcStr(frc); return false; }
+  // Command 0: the fs session, and the loader root if there is one (copies:
+  // ours are closed after).
+  if (R_SUCCEEDED(lrc)) rc = serviceDispatch(&plug, 0, .in_num_handles = 2, .in_handles = {fsH, ldrH});
+  else rc = serviceDispatch(&plug, 0, .in_num_handles = 1, .in_handles = {fsH});
+  svcCloseHandle(fsH);
+  if (R_SUCCEEDED(lrc)) svcCloseHandle(ldrH);
+  serviceClose(&plug);
+  said = R_SUCCEEDED(rc) ? std::string("gave the plugin HEN's fs session") + (R_SUCCEEDED(lrc) ? " and loader root" : "") : "the plugin refused: " + rcStr(rc);
+  return R_SUCCEEDED(rc);
+}
+
 #else
 // ============================================================== host (tests)
 // SW2_SYSFS_TEST=<dir>: <dir>/firmware, <dir>/nand and <dir>/gamecard.
 void captureRoot() {}
+void adoptHen(uint32_t, uint32_t) {}
+bool handoverToPlugin(std::string& said) { said = "not on a Switch"; return false; }
 static std::string real(const std::string& path) {
   std::string rest;
   int a = area(path, &rest);

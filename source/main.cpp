@@ -19,6 +19,7 @@
 #include <png.h>
 #include <math.h>
 #include "net.h"
+#include "sysfs.h"
 #include "ops.h"
 #include "auth.h"
 
@@ -515,6 +516,15 @@ int main(int, char**) {
   vfs::init("");
   auth::init("sdmc:/switch/sw2transfer/settings.json");
   logf("password: %s", auth::enabled() ? "on" : "off");
+  // The background plugin can't get HEN's sessions itself (kaiHEN gives them
+  // only to programs hbloader starts): hand it copies of ours, so it can open
+  // the NAND, the game card and ExeFS too, until the console restarts.
+  SysThread handover;
+  handover.start([] {
+    std::string said;
+    sysfs::handoverToPlugin(said);
+    logf("plugin handover: %s", said.c_str());
+  }, 0x8000);
 
   ServerConfig cfg;
   std::string err;

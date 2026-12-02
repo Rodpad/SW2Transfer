@@ -8,6 +8,7 @@
 // the only way to see what it does.
 #include "net.h"
 #include "sysfs.h"
+#include "handover.h"
 #include "ops.h"
 #include "auth.h"
 #include <switch.h>
@@ -95,8 +96,9 @@ static time_t settingsTime(const char* path) {
 }
 
 int main(int, char**) {
-  Handle ready;
-  if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
+  Handle ready, control;
+  // With a service published through HEN: the app hands us HEN's sessions through it (handover.cpp).
+  if (R_FAILED(pluginRuntimeInitializeWithService(&ready, &control))) return 1;
   sysfs::captureRoot();  // before fsInitialize turns the bootstrap's FS root into the shared session
 
   FsFileSystem sd;
@@ -134,6 +136,7 @@ int main(int, char**) {
     logf("cores allowed 0x%llx, memory used %llu of %llu KB, clock %lld", (unsigned long long)mask,
          (unsigned long long)(used >> 10), (unsigned long long)(total >> 10), (long long)time(nullptr));
   }
+  handoverStart(control);  // before ready: HEN lists the service only if we are ready in time
   // Ready as soon as our own setup is done; the network may come up later.
   svcSignalEvent(ready);
   logf("ready signalled");
