@@ -39,7 +39,6 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16p
 .crumbs .sep { color: var(--muted); }
 /* Current folder in the file panel: labelled, larger, current folder in full colour. */
 #crumbs { font-size: 16px; }
-#crumbs .where { color: var(--muted); font-weight: 500; font-size: 13px; margin-right: 6px; white-space: nowrap; }
 #crumbs a { color: var(--muted); }
 #crumbs a.here { color: var(--text); }
 table { width: 100%; border-collapse: collapse; }
@@ -426,12 +425,15 @@ function go(p) { if (p !== cwd) selected.clear(); cwd = p; refresh(); }
 function crumbs() {
   const c = $("crumbs"); c.innerHTML = "";
   const mk = (label, path) => { const a = document.createElement("a"); a.href = "#"; a.textContent = label; a.onclick = (ev) => { ev.preventDefault(); go(path); }; return a; };
-  if (c.id === "crumbs") c.insertAdjacentHTML("beforeend", `<span class="where">&#128193; Current folder</span>`);
   const root = srcOf(cwd);
   $("source").value = root.path;
-  c.append(mk(root.path === "/" ? "SD" : root.name, root.path));
+  c.append(mk("/", root.path));  // each source's top is its own "/"
   let acc = root.path === "/" ? "" : root.path;
-  for (const p of cwd.slice(acc.length).split("/").filter(Boolean)) { acc += "/" + p; const s = document.createElement("span"); s.className = "sep"; s.textContent = "/"; c.append(s, mk(p, acc)); }
+  cwd.slice(acc.length).split("/").filter(Boolean).forEach((p, i) => {
+    acc += "/" + p;
+    if (i) { const s = document.createElement("span"); s.className = "sep"; s.textContent = "/"; c.append(s); }
+    c.append(mk(p, acc));
+  });
   c.lastChild.classList.add("here");  // the folder you are in
   document.title = cwd === "/" ? "SW2Transfer" : `${root.path === "/" ? cwd : root.name + cwd.slice(root.path.length)} \u2013 SW2Transfer`;
 }

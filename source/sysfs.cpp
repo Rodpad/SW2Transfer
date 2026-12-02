@@ -167,14 +167,31 @@ static void realHosVersion() {
 // HEN's command for a clone of its fsp-ldr session (kaiHEN's "loader root";
 // newer than the devkit this builds with, so defined here).
 static const u32 HEN_GET_LOADER_ROOT = 23;
+// The ldr:ro session HEN's homebrew session is asked for on: the one hbloader
+// passed (the app), or else one of our own from SM (the background plugin;
+// kaiHEN may refuse it). serviceClose() is right for both.
+static Result roSession(Service* out, const char** from) {
+  *from = "hbloader's";
+  Result rc = kaihenGetRoSession(out);
+  if (R_SUCCEEDED(rc)) return rc;
+  *from = "own";
+  Handle h = INVALID_HANDLE;
+  rc = smGetServiceOriginal(&h, smEncodeName("ldr:ro"));
+  if (R_SUCCEEDED(rc)) serviceCreate(out, h);
+  return rc;
+}
 static void henOpen() {
   if (henTried) return;
   henTried = true;
   realHosVersion();
-  Service ro, hen;
-  Result rc = kaihenGetRoSession(&ro);
-  if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
-  if (R_FAILED(rc)) { probe("HEN homebrew session: %s (only this program's own access)\n\n", rcStr(rc).c_str()); return; }
+  Service ro{}, hen{};
+  const char* from;
+  Result rc = roSession(&ro, &from);
+  if (R_FAILED(rc)) { probe("ldr:ro (%s session): %s; no HEN homebrew session (only this program's own access)\n\n", from, rcStr(rc).c_str()); return; }
+  rc = kaihenOpenHomebrewSession(&ro, &hen);
+  serviceClose(&ro);
+  if (R_FAILED(rc)) { probe("HEN homebrew session (on %s ldr:ro): %s (only this program's own access)\n\n", from, rcStr(rc).c_str()); return; }
+  probe("HEN homebrew session (on %s ldr:ro): OK\n", from);
   Handle h = INVALID_HANDLE;
   rc = henGetFilesystemRoot(&hen, &h);
   if (R_SUCCEEDED(rc)) { serviceCreate(&henFs, h); haveHenFs = true; }
@@ -213,9 +230,12 @@ static Result ldrOpenCode(Service* ldr, u64 id, u32 attr, FsFileSystem* out) {
 // Another clone of HEN's FS session, for requests that may get a session
 // closed (the shared one above serves the system titles and NAND).
 static Result henFsClone(Service* out) {
-  Service ro, hen;
-  Result rc = kaihenGetRoSession(&ro);
-  if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
+  Service ro{}, hen{};
+  const char* from;
+  Result rc = roSession(&ro, &from);
+  if (R_FAILED(rc)) return rc;
+  rc = kaihenOpenHomebrewSession(&ro, &hen);
+  serviceClose(&ro);
   if (R_FAILED(rc)) return rc;
   Handle h = INVALID_HANDLE;
   rc = henGetFilesystemRoot(&hen, &h);
