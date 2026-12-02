@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "sysfs.h"
 #include <atomic>
 #include <algorithm>
 #include <functional>
@@ -31,6 +32,7 @@ static double nowSec() {
 struct File {
   std::string path;
   bool writable = false;
+  std::unique_ptr<sysfs::Reader> ro;  // a file in a read-only view (sysfs.h)
 #ifdef __SWITCH__
   FsFile fh{};
   bool open = false;
@@ -68,16 +70,16 @@ static bool pOpen(File& f, bool write, bool truncate, int64_t presize, std::stri
   }
   return true;
 }
-int64_t read(File* f, int64_t off, void* buf, size_t len) {
+static int64_t nRead(File* f, int64_t off, void* buf, size_t len) {
   u64 got = 0;
   if (R_FAILED(fsFileRead(&f->fh, off, buf, len, FsReadOption_None, &got))) return -1;
   return (int64_t)got;
 }
-bool write(File* f, int64_t off, const void* buf, size_t len) {
+static bool nWrite(File* f, int64_t off, const void* buf, size_t len) {
   return R_SUCCEEDED(fsFileWrite(&f->fh, off, buf, len, FsWriteOption_None));
 }
-int64_t size(File* f) { s64 s = 0; if (R_FAILED(fsFileGetSize(&f->fh, &s))) return -1; return s; }
-Kind stat(const std::string& path, int64_t* sz) {
+static int64_t nSize(File* f) { s64 s = 0; if (R_FAILED(fsFileGetSize(&f->fh, &s))) return -1; return s; }
+static Kind nStat(const std::string& path, int64_t* sz) {
   FsDirEntryType t; FsPath p(path);
   if (path == "/") return DIR_;
   if (R_FAILED(fsFsGetEntryType(sd, p.p, &t))) return NONE;
@@ -88,11 +90,11 @@ Kind stat(const std::string& path, int64_t* sz) {
   }
   return FILE_;
 }
-int64_t modifiedTime(const std::string& path) {
+static int64_t nModifiedTime(const std::string& path) {
   FsTimeStampRaw ts; memset(&ts, 0, sizeof ts); FsPath p(path);
   return R_SUCCEEDED(fsFsGetFileTimeStampRaw(sd, p.p, &ts)) && ts.is_valid ? (int64_t)ts.modified : 0;
 }
-bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
+static bool nList(const std::string& path, std::vector<Entry>& out, std::string& err) {
   FsDir d; FsPath p(path);
   Result rc = fsFsOpenDirectory(sd, p.p, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d);
   if (R_FAILED(rc)) { err = resStr(rc); return false; }
@@ -114,22 +116,22 @@ bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
   }
   return true;
 }
-bool mkdir(const std::string& path, std::string& err) {
+static bool nMkdir(const std::string& path, std::string& err) {
   FsPath p(path); Result rc = fsFsCreateDirectory(sd, p.p);
   if (R_FAILED(rc)) { err = resStr(rc); return false; } return true;
 }
-bool removeFile(const std::string& path, std::string& err) {
+static bool nRemoveFile(const std::string& path, std::string& err) {
   release(path);
   FsPath p(path); Result rc = fsFsDeleteFile(sd, p.p);
   if (R_FAILED(rc)) { err = resStr(rc); return false; } return true;
 }
-bool removeDir(const std::string& path, bool recursive, std::string& err) {
+static bool nRemoveDir(const std::string& path, bool recursive, std::string& err) {
   if (path == "/") { err = "refusing to delete the root"; return false; }
   reap(true);
   FsPath p(path); Result rc = recursive ? fsFsDeleteDirectoryRecursively(sd, p.p) : fsFsDeleteDirectory(sd, p.p);
   if (R_FAILED(rc)) { err = resStr(rc); return false; } return true;
 }
-bool rename(const std::string& from, const std::string& to, std::string& err) {
+static bool nRename(const std::string& from, const std::string& to, std::string& err) {
   Kind k = stat(from);
   if (k == NONE) { err = "not found"; return false; }
   if (k == FILE_) release(from); else reap(true);
@@ -151,7 +153,7 @@ static bool pOpen(File& f, bool write, bool truncate, int64_t presize, std::stri
   if (write && presize >= 0 && ftruncate(f.fd, presize) != 0) { err = strerror(errno); return false; }
   return true;
 }
-int64_t read(File* f, int64_t off, void* buf, size_t len) {
+static int64_t nRead(File* f, int64_t off, void* buf, size_t len) {
   size_t got = 0;
   while (got < len) {
     ssize_t n = pread(f->fd, (char*)buf + got, len - got, off + got);
@@ -161,7 +163,7 @@ int64_t read(File* f, int64_t off, void* buf, size_t len) {
   }
   return (int64_t)got;
 }
-bool write(File* f, int64_t off, const void* buf, size_t len) {
+static bool nWrite(File* f, int64_t off, const void* buf, size_t len) {
   size_t put = 0;
   while (put < len) {
     ssize_t n = pwrite(f->fd, (const char*)buf + put, len - put, off + put);
@@ -170,19 +172,19 @@ bool write(File* f, int64_t off, const void* buf, size_t len) {
   }
   return true;
 }
-int64_t size(File* f) { struct stat st; if (fstat(f->fd, &st)) return -1; return st.st_size; }
-Kind stat(const std::string& path, int64_t* sz) {
+static int64_t nSize(File* f) { struct stat st; if (fstat(f->fd, &st)) return -1; return st.st_size; }
+static Kind nStat(const std::string& path, int64_t* sz) {
   struct stat st;
   if (::stat(real(path).c_str(), &st)) return NONE;
   if (S_ISDIR(st.st_mode)) return DIR_;
   if (sz) *sz = st.st_size;
   return FILE_;
 }
-int64_t modifiedTime(const std::string& path) {
+static int64_t nModifiedTime(const std::string& path) {
   struct stat st;
   return ::stat(real(path).c_str(), &st) == 0 ? (int64_t)st.st_mtime : 0;
 }
-bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
+static bool nList(const std::string& path, std::vector<Entry>& out, std::string& err) {
   DIR* d = opendir(real(path).c_str());
   if (!d) { err = strerror(errno); return false; }
   while (dirent* e = readdir(d)) {
@@ -201,10 +203,10 @@ bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
   closedir(d);
   return true;
 }
-bool mkdir(const std::string& path, std::string& err) {
+static bool nMkdir(const std::string& path, std::string& err) {
   if (::mkdir(real(path).c_str(), 0755)) { err = strerror(errno); return false; } return true;
 }
-bool removeFile(const std::string& path, std::string& err) {
+static bool nRemoveFile(const std::string& path, std::string& err) {
   release(path);
   if (unlink(real(path).c_str())) { err = strerror(errno); return false; } return true;
 }
@@ -220,14 +222,14 @@ static bool rmTree(const std::string& rp) {
   closedir(d);
   return rmdir(rp.c_str()) == 0;
 }
-bool removeDir(const std::string& path, bool recursive, std::string& err) {
+static bool nRemoveDir(const std::string& path, bool recursive, std::string& err) {
   if (path == "/") { err = "refusing to delete the root"; return false; }
   reap(true);
   bool ok = recursive ? rmTree(real(path)) : rmdir(real(path).c_str()) == 0;
   if (!ok) err = strerror(errno);
   return ok;
 }
-bool rename(const std::string& from, const std::string& to, std::string& err) {
+static bool nRename(const std::string& from, const std::string& to, std::string& err) {
   release(from);
   if (::rename(real(from).c_str(), real(to).c_str())) { err = strerror(errno); return false; } return true;
 }
@@ -235,6 +237,36 @@ int64_t freeSpace() { struct statvfs s; if (statvfs(root.c_str(), &s)) return -1
 #endif
 
 // ---------------------------------------------------------------- common
+// The read-only sources (/:firmware, /:nand, /:gamecard) go to sysfs;
+// nothing in them may change.
+static const char* RO_ERR = "read-only: the firmware, NAND and game card folders can't be changed";
+bool readOnly(const std::string& path) { return sysfs::owns(path); }
+Kind stat(const std::string& path, int64_t* sz) { return sysfs::owns(path) ? sysfs::stat(path, sz) : nStat(path, sz); }
+int64_t modifiedTime(const std::string& path) { return sysfs::owns(path) ? sysfs::modifiedTime(path) : nModifiedTime(path); }
+bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
+  if (sysfs::owns(path)) return sysfs::list(path, out, err);
+  if (!nList(path, out, err)) return false;
+  return true;
+}
+bool mkdir(const std::string& path, std::string& err) {
+  if (sysfs::owns(path)) { err = RO_ERR; return false; }
+  return nMkdir(path, err);
+}
+bool removeFile(const std::string& path, std::string& err) {
+  if (sysfs::owns(path)) { err = RO_ERR; return false; }
+  return nRemoveFile(path, err);
+}
+bool removeDir(const std::string& path, bool recursive, std::string& err) {
+  if (sysfs::owns(path)) { err = RO_ERR; return false; }
+  return nRemoveDir(path, recursive, err);
+}
+bool rename(const std::string& from, const std::string& to, std::string& err) {
+  if (sysfs::owns(from) || sysfs::owns(to)) { err = RO_ERR; return false; }
+  return nRename(from, to, err);
+}
+int64_t read(File* f, int64_t off, void* buf, size_t len) { return f->ro ? f->ro->read(off, buf, len) : nRead(f, off, buf, len); }
+bool write(File* f, int64_t off, const void* buf, size_t len) { return !f->ro && nWrite(f, off, buf, len); }
+int64_t size(File* f) { return f->ro ? f->ro->size : nSize(f); }
 std::string resolve(const std::string& cwd, const std::string& arg) {
   std::string full = (!arg.empty() && arg[0] == '/') ? arg : cwd + "/" + arg;
   std::vector<std::string> parts;
@@ -283,6 +315,7 @@ static const size_t MAX_OPEN = 24;  // see trimLocked
 static void trimLocked(size_t keep, double t, bool all);
 
 FileRef openWrite(const std::string& path, Trunc trunc, int64_t presize, std::string& err) {
+  if (sysfs::owns(path)) { err = RO_ERR; return nullptr; }
   std::lock_guard<std::mutex> lk(mu);
   readers.erase(path);  // their size would be stale
   auto it = writers.find(path);
@@ -313,7 +346,7 @@ FileRef openWrite(const std::string& path, Trunc trunc, int64_t presize, std::st
 }
 
 FileRef openRead(const std::string& path, std::string& err) {
-  std::lock_guard<std::mutex> lk(mu);
+  std::unique_lock<std::mutex> lk(mu);
   auto w = writers.find(path);
   if (w != writers.end()) { w->second.lastUse = nowSec(); return w->second.ref; }  // read what is being written
   auto range = readers.equal_range(path);
@@ -322,7 +355,13 @@ FileRef openRead(const std::string& path, std::string& err) {
   trimLocked(MAX_OPEN - 1, nowSec(), false);
   auto f = std::make_shared<File>();
   f->path = path;
-  if (!pOpen(*f, false, false, -1, err)) return nullptr;
+  if (sysfs::owns(path)) {
+    // Opening one can take a while (the first file of a system title tries
+    // several ways in): not with the handle cache locked.
+    lk.unlock();
+    if (!(f->ro = sysfs::open(path, err))) return nullptr;
+    lk.lock();
+  } else if (!pOpen(*f, false, false, -1, err)) return nullptr;
   readers.insert({path, {f, nowSec()}});
   return f;
 }

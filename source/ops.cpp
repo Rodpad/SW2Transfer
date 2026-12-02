@@ -92,6 +92,7 @@ void run() {
 std::shared_ptr<OpJob> opsCopy(const std::string& from, const std::string& to, std::string& err) {
   if (from == "/") { err = "cannot copy the whole card"; return nullptr; }
   if (vfs::stat(from) == vfs::NONE) { err = "not found: " + from; return nullptr; }
+  if (vfs::readOnly(to)) { err = "read-only: the firmware, NAND and game card folders can't be changed"; return nullptr; }
   if (vfs::stat(to) != vfs::NONE) { err = "already exists: " + to; return nullptr; }
   if (to == from || to.compare(0, from.size() + 1, from + "/") == 0) { err = "cannot copy a folder into itself"; return nullptr; }
   auto j = std::make_shared<OpJob>();

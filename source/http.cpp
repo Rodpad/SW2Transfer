@@ -2,12 +2,15 @@
 //
 //   GET  /                         web page (romfs:/web/index.html)
 //   GET  /api/info                 {"name","version","free"}
-//   GET  /api/list?path=/x         {"path","entries":[{"name","dir","size"}]}
+//   GET  /api/list?path=/x         {"path","readOnly","entries":[{"name","dir","size","ro" (read-only view)}]}
 //   GET  /dl/<path>[?dl=1]         file, Range: bytes=a-b supported (206)
 //   HEAD /dl/<path>                size only
 //   POST /api/create?path=&size=   create/replace a file, preallocated
 //   PUT  /ul/<path>?offset=N       write the body at offset N (no truncation)
 //   POST /api/mkdir?path=   /api/delete?path=[&recursive=1]   /api/rename?from=&to=
+//   GET  /api/zip?dir=/x&names=a%0Ab   prepares a zip of dir/a and dir/b (folders with everything in them):
+//                                  {"token","size","files","folders","bytes"}
+//   GET  /zip/<token>/<name>.zip   that zip, streamed (stored, Zip64 past 4 GB; one connection)
 //   GET  /api/speed?bytes=N        N zero bytes from memory (network test, no SD access)
 //   PUT  /api/speed                body read and dropped (network test, nothing written)
 //
@@ -16,6 +19,8 @@
 #include "net.h"
 #include "ops.h"
 #include "auth.h"
+#include "zipstream.h"
+#include "sysfs.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -72,7 +77,9 @@ std::string headString(int code, const std::string& type, int64_t len, bool keep
   // no-cache, not no-store: Chrome fails every request ("Failed to fetch") once a page has had about 16,384
   // no-store responses (2 MB upload chunks and the status the page asks for every second), which stopped web
   // page uploads of extra large files partway.
-  out += "Accept-Ranges: bytes\r\nCache-Control: no-cache\r\n";
+  // A streamed zip can't start part-way (its CRCs come from the data before).
+  out += type == "application/zip" ? "Accept-Ranges: none\r\n" : "Accept-Ranges: bytes\r\n";
+  out += "Cache-Control: no-cache\r\n";
   out += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   return out + extra + "\r\n";
 }
@@ -264,7 +271,7 @@ struct HttpConn : Conn {
       if (n == 0) { dead = true; return; }
       if (n < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) dead = true; break; }
       in.append(b, n);
-      if (in.size() > 65536 && in.find("\r\n\r\n") == std::string::npos) { dead = true; return; }
+      if (in.size() > 262144 && in.find("\r\n\r\n") == std::string::npos) { dead = true; return; }
       if (in.find("\r\n\r\n") != std::string::npos || (size_t)n < sizeof b) break;  // body is read by the pump
     }
     if (state == HEADERS) parseRequest();
@@ -428,7 +435,7 @@ struct HttpConn : Conn {
     }
     // Requests of a transfer that was cancelled are refused, so clients stop.
     if (!xferIdAllowed(q("x"))) return refuse(410, "{\"ok\":false,\"error\":\"cancelled\"}");
-    bool bulk = (method == "GET" && reqPath.compare(0, 4, "/dl/") == 0) || (method == "PUT" && reqPath.compare(0, 4, "/ul/") == 0) ||
+    bool bulk = ((method == "GET" || method == "HEAD") && (reqPath.compare(0, 4, "/dl/") == 0 || reqPath.compare(0, 5, "/zip/") == 0)) || (method == "PUT" && reqPath.compare(0, 4, "/ul/") == 0) ||
                 reqPath == "/api/speed";
     if (bulk && !hasSlot) {
       if (!takeTransferSlot()) { state = PARKED; return; }
@@ -464,8 +471,10 @@ struct HttpConn : Conn {
     }
     if (reqPath == "/api/info") {
       int64_t fr = vfs::freeSpace();
+      std::string src;
+      for (auto& so : sysfs::sources()) src += std::string(src.empty() ? "" : ",") + "{\"path\":" + jsonStr(so.path) + ",\"name\":" + jsonStr(so.name) + "}";
       respond(200, "application/json", std::string("{\"name\":\"SW2Transfer\",\"version\":") + jsonStr(g_appVersion) + ",\"free\":" + std::to_string(fr) +
-                                             ",\"auth\":" + (auth::enabled() ? "true" : "false") + ",\"ftp\":" + std::to_string(g_ftpPort.load()) +
+                                             ",\"auth\":" + (auth::enabled() ? "true" : "false") + ",\"ftp\":" + std::to_string(g_ftpPort.load()) + ",\"sources\":[" + src + "]" +
 #ifdef SW2_PLUGIN
                                              ",\"background\":true" +
 #endif
@@ -478,16 +487,41 @@ struct HttpConn : Conn {
       async([path](bool ka) {
         std::vector<vfs::Entry> ents; std::string err;
         if (!vfs::list(path, ents, err)) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
-        std::string s = "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"entries\":[";
+        std::string s = "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"readOnly\":" + (vfs::readOnly(path) ? "true" : "false") + ",\"entries\":[";
         for (size_t i = 0; i < ents.size(); i++) {
           if (i) s += ",";
           s += "{\"name\":" + jsonStr(ents[i].name) + ",\"dir\":" + (ents[i].dir ? "true" : "false") + ",\"size\":" + std::to_string(ents[i].size) +
-               ",\"created\":" + std::to_string(ents[i].created) + ",\"modified\":" + std::to_string(ents[i].modified) + "}";
+               ",\"created\":" + std::to_string(ents[i].created) + ",\"modified\":" + std::to_string(ents[i].modified) +
+               (vfs::readOnly(path == "/" ? "/" + ents[i].name : path + "/" + ents[i].name) ? ",\"ro\":true" : "") + "}";
         }
         return jsonResponse(200, s + "]}", ka);
       });
       return;
     }
+    if (method == "GET" && reqPath == "/api/zip") {
+      std::string dir = vfs::resolve("/", q("dir"));
+      std::vector<std::string> names;
+      std::string all = q("names");
+      for (size_t i = 0; i <= all.size();) {
+        size_t e = all.find('\n', i); if (e == std::string::npos) e = all.size();
+        if (e > i) names.push_back(all.substr(i, e - i));
+        i = e + 1;
+      }
+      drainBody();
+      // Walking the folders goes through the disk pool.
+      async([dir, names](bool ka) {
+        std::string err;
+        if (names.empty()) return jsonResponse(400, "{\"ok\":false,\"error\":\"nothing selected\"}", ka);
+        auto z = zipstream::build(dir, names, err);
+        if (!z) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
+        std::string t = zipstream::remember(z);
+        logf("HTTP zip of %d file(s), %d folder(s) in %s: %lld bytes", z->files, z->folders, dir.c_str(), (long long)z->total);
+        return jsonResponse(200, "{\"ok\":true,\"token\":\"" + t + "\",\"size\":" + std::to_string(z->total) + ",\"files\":" +
+                                 std::to_string(z->files) + ",\"folders\":" + std::to_string(z->folders) + ",\"bytes\":" + std::to_string(z->bytes) + "}", ka);
+      });
+      return;
+    }
+    if ((method == "GET" || method == "HEAD") && reqPath.compare(0, 5, "/zip/") == 0) return zipDownload();
     if ((method == "GET" || method == "HEAD") && reqPath.compare(0, 4, "/dl/") == 0) return download(vfs::resolve("/", reqPath.substr(3)));
     if (method == "PUT" && reqPath.compare(0, 4, "/ul/") == 0) return upload(vfs::resolve("/", reqPath.substr(3)));
     if (method == "POST" && reqPath == "/api/create") {
@@ -559,7 +593,7 @@ struct HttpConn : Conn {
       drainBody();
       async([what, path, to, rec](bool ka) {
         std::string err; bool ok;
-        if (what == "mkdir") ok = vfs::mkdirs(path) || (err = "cannot create", false);
+        if (what == "mkdir") ok = vfs::mkdirs(path) || (err = vfs::readOnly(path) ? "read-only: the firmware, NAND and game card folders can't be changed" : "cannot create", false);
         else if (what == "rename") {
           // Never replace: moving onto an existing name fails.
           if (vfs::stat(to) != vfs::NONE) { err = "already exists: " + to; ok = false; }
@@ -615,6 +649,29 @@ struct HttpConn : Conn {
     respondHead(ranged ? 206 : 200, "application/octet-stream", len, extra);
     if (method == "HEAD" || len == 0) return finishRequest();
     pump.sendFile(f, from, len, transferAttach(path, false, size, via()));
+    epoch = g_cancelEpoch;
+    state = SENDING;
+  }
+
+  // GET /zip/<token>/<name>: a zip prepared by /api/zip.
+  void zipDownload() {
+    std::string rest = reqPath.substr(5);
+    size_t sl = rest.find('/');
+    auto z = zipstream::find(rest.substr(0, sl));
+    if (!z) { error(404, "this download has expired: start it again from the page"); return finishRequest(); }
+    std::string name = sl == std::string::npos || sl + 1 >= rest.size() ? "transfer.zip" : rest.substr(sl + 1);
+    std::string ascii, pct;
+    static const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : name) {
+      ascii += c >= 0x20 && c < 0x7f && c != '"' && c != '\\' ? (char)c : '_';
+      if (isalnum(c) || strchr("-._~", c)) pct += (char)c; else { pct += '%'; pct += hex[c >> 4]; pct += hex[c & 15]; }
+    }
+    respondHead(200, "application/zip", z->total,
+                "Content-Disposition: attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + pct + "\r\n");
+    if (method == "HEAD") return finishRequest();
+    logf("HTTP zip %s/%s: sending %lld bytes", z->base == "/" ? "" : z->base.c_str(), name.c_str(), (long long)z->total);
+    pump.sendZip(std::make_shared<zipstream::Stream>(z),
+                 transferAttach((z->base == "/" ? "/" : z->base + "/") + name, false, z->total, via()));
     epoch = g_cancelEpoch;
     state = SENDING;
   }

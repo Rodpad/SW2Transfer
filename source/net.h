@@ -141,9 +141,15 @@ struct Buf {
   int64_t result = 0;   // job result: bytes read, or 0/-1 for writes
   JobRef job;
   enum State { EMPTY, FILLING, FULL, DISK } state = EMPTY;
+  // Zip streams: the CRC of each piece of file data read into it, the read's
+  // error, and whether its CRCs have been filled in (it may be sent then).
+  std::vector<uint32_t> crcs;
+  std::string err;
+  bool posted = false;
 };
+namespace zipstream { struct Stream; }
 struct Pump {
-  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE } mode = NONE;
+  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP } mode = NONE;
   std::string mem; size_t memPos = 0;
   vfs::FileRef file;
   int64_t nextOff = 0;          // next file offset to read/write
@@ -153,9 +159,11 @@ struct Pump {
   std::deque<std::shared_ptr<Buf>> q;  // in file order
   TransferRef stat;
   int64_t moved = 0;
+  std::shared_ptr<zipstream::Stream> zip;  // SEND_ZIP (nextOff/remaining count stream bytes)
 
   void sendMem(std::string s);
   void sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st);
+  void sendZip(std::shared_ptr<zipstream::Stream> z, TransferRef st);
   void recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre = nullptr, size_t preLen = 0);
   void reset();
   short events() const;         // POLLIN / POLLOUT wanted on the socket

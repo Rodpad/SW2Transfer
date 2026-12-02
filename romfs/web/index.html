@@ -62,7 +62,9 @@ input[type=password] { font: inherit; color: var(--text); background: var(--bg);
 input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; vertical-align: middle; }
 tr.row.picked { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .selbar { background: var(--bg); }
-.selbar button:disabled { opacity: .45; cursor: default; }
+button:disabled, .selbar button:disabled { opacity: .45; cursor: default; }
+button:disabled:hover { background: var(--panel); filter: none; }
+button.primary:disabled:hover { background: var(--accent); }
 .picklist { border: 1px solid var(--line); border-radius: 10px; max-height: 50vh; overflow-y: auto; margin: 10px 0; }
 .picklist div { padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .picklist div:last-child { border-bottom: 0; }
@@ -104,6 +106,36 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
 h2 { font-size: 14px; margin: 0; }
 @media (max-width: 900px) { .c-created { display: none; } }
 @media (max-width: 640px) { header { padding: 12px 16px; } main { padding: 12px 16px; } .c-size, .c-modified { display: none; } }
+/* File viewer. The text area uses Notepad++'s default style (light, Consolas, grey line-number margin). */
+#viewDlg { width: min(1200px, calc(100vw - 24px)); height: calc(100vh - 40px); max-height: none; }
+#viewDlg[open] { display: flex; flex-direction: column; }
+#viewDlg .vtop { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+#viewDlg .vtop h2 { font-size: 16px; margin: 0; flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#viewInfo { padding: 6px 16px; color: var(--muted); font-size: 13px; border-bottom: 1px solid var(--line); }
+#viewBody { flex: 1; overflow: auto; min-height: 0; }
+#viewBody .msg { padding: 40px 20px; text-align: center; color: var(--muted); }
+#viewBody .pic { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 12px;
+  background: repeating-conic-gradient(#2a2e36 0 25%, #1f2228 0 50%) 0 0 / 20px 20px; }
+#viewBody .pic img { max-width: 100%; max-height: calc(100vh - 190px); cursor: zoom-in; }
+#viewBody .pic.actual { display: block; }
+#viewBody .pic.actual img { max-width: none; max-height: none; cursor: zoom-out; }
+.code { counter-reset: ln; font: 13px/1.5 Consolas, "Courier New", ui-monospace, Menlo, monospace; background: #fff; color: #000; min-height: 100%; width: max-content; min-width: 100%; }
+.code .l { display: block; padding: 0 12px 0 5em; position: relative; white-space: pre; min-height: 1.5em; }
+.code .l::before { counter-increment: ln; content: counter(ln); position: absolute; left: 0; top: 0; bottom: 0; width: 3.6em; padding-right: .6em; text-align: right; color: #808080; background: #e4e4e4; border-right: 1px solid #d0d0d0; }
+.code.wrap { width: auto; }
+.code.wrap .l { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code.hex .l { padding-left: 12px; }
+.code.hex .l::before { content: none; }
+.hk { color: #0000ff; font-weight: bold; } .ht { color: #8000ff; } .hc { color: #008000; } .hs { color: #808080; }
+.hn { color: #ff8000; } .ho { color: #000080; font-weight: bold; } .hp { color: #804000; } .hs3 { color: #ff8000; } .hpn { color: #ff0000; }
+.htag { color: #0000ff; } .hattr { color: #ff0000; } .hval { color: #8000ff; font-weight: bold; } .hent { font-style: italic; }
+.hsec { color: #8000ff; font-weight: bold; background: #f2f4ff; } .hkey { color: #0000ff; } .hasg { color: #ff0000; } .hjk { color: #8000ff; }
+.hoff { color: #808080; } .hasc { color: #8000ff; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; }
+.seg button:first-child { border-radius: 8px 0 0 8px; }
+.seg button:last-child { border-radius: 0 8px 8px 0; border-left: 0; }
+.seg button.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -119,6 +151,7 @@ h2 { font-size: 14px; margin: 0; }
 <main>
   <section class="card">
     <div class="bar">
+      <select id="source" title="What to browse: the SD card, or one of the console's read-only sources" hidden></select>
       <div class="crumbs" id="crumbs"></div>
       <span class="spacer"></span>
       <button id="logout" hidden>Sign out</button>
@@ -163,6 +196,16 @@ h2 { font-size: 14px; margin: 0; }
   <p id="dupMsg"></p>
   <div class="pickfoot"><button id="dupCancel">Cancel transfer</button><span class="spacer"></span><button id="dupOverAll">Overwrite all</button><button class="primary" id="dupSkipAll">Skip all</button></div>
 </div></dialog>
+<dialog id="viewDlg">
+  <div class="vtop"><h2 id="viewName"></h2>
+    <span class="seg" role="group" aria-label="Show as"><button id="viewText" title="Show as text, coloured like Notepad++">Text</button><button id="viewHex" title="Show the bytes in hex">Hex</button></span>
+    <select id="viewLang" title="The file's language (sets the colours)"></select>
+    <button id="viewWrap" title="Wrap long lines">Wrap</button>
+    <button id="viewPrev" title="Previous file in this folder (left arrow)">Prev</button><button id="viewNext" title="Next file in this folder (right arrow)">Next</button>
+    <button id="viewDl">Download</button><button id="viewClose">Close</button></div>
+  <div id="viewInfo"></div>
+  <div id="viewBody"></div>
+</dialog>
 <dialog id="helpDlg"><div class="help">
   <div class="top"><h2>Help</h2><button id="helpClose">Close</button></div>
   <h3>Uploading</h3>
@@ -177,12 +220,14 @@ h2 { font-size: 14px; margin: 0; }
   <ul>
     <li>Click a file to tick it. <b>Download</b> on its row saves it: the chunks are put together in the browser, then saved to your Downloads.</li>
     <li>Files over 3.5 GB download over a single connection.</li>
-    <li>Each file has <b>Download</b>, and every row has <b>Rename</b> and <b>Delete</b> (deleting a folder removes everything in it). <b>New folder</b> makes a folder here.</li>
+    <li>Each file has <b>View</b> and <b>Download</b>, and every row has <b>Rename</b> and <b>Delete</b> (deleting a folder removes everything in it). <b>New folder</b> makes a folder here.</li>
+    <li><b>View</b> shows a file without downloading it: pictures (PNG, JPEG, GIF, WebP, BMP, SVG, ICO, AVIF) as themselves, click for actual size; anything else as <b>Text</b>, coloured as Notepad++ colours its language (pick another from the menu), or as <b>Hex</b>: switch between them at the top. Readable files (text, code, settings, logs) open as text, others as hex. Only the start of a big file is shown, the first 1 MB of text or 64 KB as hex, and pictures over 64 MB aren't shown: download the file for all of it. <b>Prev</b> and <b>Next</b> (or the arrow keys) step through the folder's files.</li>
     <li>Tick the boxes to work on several items: <b>Download selected</b> saves them (see below), <b>Copy to&hellip;</b> and <b>Move to&hellip;</b> let you click through folders to pick the destination, <b>Delete</b> removes them. The box in the bar ticks everything in the folder.</li>
     <li><b>Password:</b> press &minus; on the Switch to set one. This page then asks for it, and keeps you signed in for 12 hours; <b>Sign out</b> ends it early.</li>
     <li><b>Cancel all</b> (under Transfers) stops every transfer and copy, from any device. Unfinished uploads and copies are deleted from the Switch. On the Switch, press X twice; in a terminal, <code>sw2xfer.py cancel</code>.</li>
     <li>Copies run on the Switch and show their progress under Transfers. A copy into the same folder is named &ldquo;name copy&rdquo;. Moves are instant and never replace an existing item.</li>
-    <li><b>Download selected</b> saves one ticked file as it is; several items, or folders (with everything in them), come as one <code>transfer.zip</code>. A file's own <b>Download</b> button always saves just that file. A zip is limited to 1.5 GB, since the browser builds it in memory; past that the page offers to download the files one by one instead (into Downloads, without their folders), or, when the selection has more than one folder, points you to the command-line client (it keeps folders and has no limit) or FTP.</li>
+    <li><b>Read-only sources</b> in the menu beside the current folder, besides the SD card: <b>Firmware</b> (the installed system titles: each one's <code>exefs</code> and <code>romfs</code>, the encrypted NCAs in <code>raw</code>, and <code>index.txt</code>), <b>NAND (system)</b> (the NAND SYSTEM partition as stored) and <b>Game card</b> (the inserted game card's partitions). Download or copy from them; nothing in them can be uploaded, renamed, moved or deleted. They hold files personal to your console: don't share them.</li>
+    <li><b>Download selected</b> saves ticked files into your Downloads folder, each as itself (your browser may ask once to allow several downloads). When a folder is ticked, everything ticked comes as one zip instead, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. The Switch builds the zip as it sends it, so there is no size limit and the download starts straight away; it uses one connection, and if it is interrupted it starts again from the beginning. A file's own <b>Download</b> button always saves just that file.</li>
   </ul>
   <h3>Speed settings</h3>
   <p><b>Connections</b> is how many connections are used in all: up to 4 files move at once, and spare connections help big files. <b>Chunk</b> is the piece each one moves at a time. 8 connections with 2 MB chunks were fastest in tests.</p>
@@ -198,6 +243,16 @@ h2 { font-size: 14px; margin: 0; }
 const $ = (id) => document.getElementById(id);
 let cwd = "/";
 try { cwd = localStorage.getItem("sw2t.cwd") || "/"; } catch (e) {}
+// Earlier versions showed the read-only sources as folders in the SD card's root.
+cwd = cwd.replace(/^\/@(firmware|nand-system|gamecard)(?=\/|$)/, (m, n) => "/:" + (n === "nand-system" ? "nand" : n));
+// Sources: the SD card ("/"), and the console's read-only ones from /api/info.
+let sources = [{ path: "/", name: "SD card" }];
+const srcOf = (p) => sources.find((s) => s.path !== "/" && (p === s.path || p.startsWith(s.path + "/"))) || sources[0];
+function fillSources() {
+  const sel = $("source"); sel.innerHTML = "";
+  for (const so of sources) sel.add(new Option(so.name, so.path));
+  sel.value = srcOf(cwd).path; sel.hidden = sources.length < 2;
+}
 try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
 $("conns").onchange = () => { try { localStorage.setItem("sw2t.conns", $("conns").value); } catch (e) {} };
 $("chunk").onchange = () => { try { localStorage.setItem("sw2t.chunk", $("chunk").value); } catch (e) {} };
@@ -246,6 +301,7 @@ async function api(method, ep, params, retried) {
 // ---------------------------------------------------------------- browsing
 // Listing: fetched once per folder, sorted and drawn by render().
 let listing = [], sortKey = "name", sortDir = 1;
+let cwdRO = false;  // the firmware, NAND and game card folders can only be read
 try { const so = JSON.parse(localStorage.getItem("sw2t.sort") || "null"); if (so && ["name", "size", "created", "modified"].includes(so.k)) { sortKey = so.k; sortDir = so.d === -1 ? -1 : 1; } } catch (e) {}
 const COLS = [["name", "Name"], ["size", "Size"], ["created", "Created"], ["modified", "Modified"]];
 function fmtTime(t) {
@@ -289,13 +345,27 @@ async function refresh() {
   try {
     const j = await api("GET", "/api/list", { path: cwd });
     cwd = j.path;
+    cwdRO = !!j.readOnly;
     try { localStorage.setItem("sw2t.cwd", cwd); } catch (e) {}
     listing = j.entries;
     render();
   } catch (err) {
-    if (cwd !== "/") { cwd = "/"; return refresh(); }
     header();
-    $("list").innerHTML = `<tr><td class="empty" colspan="6">Cannot list: ${err.message}</td></tr>`;
+    listing = []; shown = [];
+    const list = $("list");
+    list.innerHTML = "";
+    if (cwd !== "/") {
+      // Say why, and keep the way out (the path above works too).
+      const tr = document.createElement("tr"); tr.className = "row";
+      const name = document.createElement("td"); name.className = "name"; name.colSpan = 5;
+      name.innerHTML = `<span class="icon">&#128193;</span>`; name.append(".. (up)"); name.title = "Up one folder";
+      name.onclick = () => go(cwd.replace(/\/[^/]*$/, "") || "/");
+      tr.append(document.createElement("td"), name); list.append(tr);
+    }
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.className = "empty"; td.colSpan = 6; td.textContent = "Cannot list: " + err.message;
+    tr.append(td); list.append(tr);
+    selUpdate();
   }
   crumbs();
   api("GET", "/api/info", {}).then((j) => { $("free").textContent = j.free >= 0 ? human(j.free) + " free on SD" : ""; }).catch(() => {});
@@ -305,9 +375,11 @@ function render() {
   header();
   const ents = sorted(listing);
   list.innerHTML = "";
-  shown = ents.map((e) => ({ path: join(cwd, e.name), name: e.name, dir: e.dir, size: e.size, modified: e.modified }));
+  shown = ents.map((e) => ({ path: join(cwd, e.name), name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: cwdRO || !!e.ro }));
+  for (const id of ["mkdir", "upFiles", "upFolder"]) { $(id).disabled = cwdRO; $(id).title = cwdRO ? "This folder is read-only" : ""; }
+  $("drop").textContent = cwdRO ? "This folder is read-only: copy or download from it" : "Drop files or folders here to upload them into the current folder";
   for (const p of [...selected.keys()]) if (!shown.some((e) => e.path === p)) selected.delete(p);
-  if (cwd !== "/") ents.unshift({ name: "..", dir: true, up: true });
+  if (cwd !== srcOf(cwd).path) ents.unshift({ name: "..", dir: true, up: true });
   for (const e of ents) {
     const tr = document.createElement("tr"); tr.className = "row";
     const td = (cls, text) => { const c = document.createElement("td"); c.className = cls; if (text !== undefined) c.textContent = text; return c; };
@@ -324,7 +396,7 @@ function render() {
       cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = selected.has(p);
       cb.setAttribute("aria-label", "Select " + e.name);
       tr.classList.toggle("picked", cb.checked);
-      cb.onchange = () => { if (cb.checked) selected.set(p, { path: p, name: e.name, dir: e.dir, size: e.size, modified: e.modified }); else selected.delete(p); tr.classList.toggle("picked", cb.checked); selUpdate(); };
+      cb.onchange = () => { if (cb.checked) selected.set(p, { path: p, name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: cwdRO || !!e.ro }); else selected.delete(p); tr.classList.toggle("picked", cb.checked); selUpdate(); };
       sel.append(cb);
     }
     // A folder opens; a file is ticked or unticked (its Download button saves it).
@@ -336,11 +408,13 @@ function render() {
       const del = document.createElement("button"); del.textContent = "Delete";
       del.onclick = async () => { if (!confirm(`Delete ${e.name}${e.dir ? " and everything in it" : ""}?`)) return; await guard(() => api("POST", "/api/delete", { path: p, recursive: e.dir ? "1" : "0" })); refresh(); };
       if (!e.dir) {
+        const vw = document.createElement("button"); vw.textContent = "View";
+        vw.onclick = () => openViewer(p);
         const dl = document.createElement("button"); dl.textContent = "Download";
         dl.onclick = () => download(p, e.size);
-        act.append(dl, " ");
+        act.append(vw, " ", dl, " ");
       }
-      act.append(ren, " ", del);
+      if (!cwdRO && !e.ro) act.append(ren, " ", del);
     }
     tr.append(sel, name, size, created, modified, act); list.append(tr);
   }
@@ -351,15 +425,17 @@ async function guard(fn) { try { return await fn(); } catch (e) { alert(e.messag
 function go(p) { if (p !== cwd) selected.clear(); cwd = p; refresh(); }
 function crumbs() {
   const c = $("crumbs"); c.innerHTML = "";
-  const parts = cwd.split("/").filter(Boolean);
   const mk = (label, path) => { const a = document.createElement("a"); a.href = "#"; a.textContent = label; a.onclick = (ev) => { ev.preventDefault(); go(path); }; return a; };
   if (c.id === "crumbs") c.insertAdjacentHTML("beforeend", `<span class="where">&#128193; Current folder</span>`);
-  c.append(mk("SD", "/"));
-  let acc = "";
-  for (const p of parts) { acc += "/" + p; const s = document.createElement("span"); s.className = "sep"; s.textContent = "/"; c.append(s, mk(p, acc)); }
+  const root = srcOf(cwd);
+  $("source").value = root.path;
+  c.append(mk(root.path === "/" ? "SD" : root.name, root.path));
+  let acc = root.path === "/" ? "" : root.path;
+  for (const p of cwd.slice(acc.length).split("/").filter(Boolean)) { acc += "/" + p; const s = document.createElement("span"); s.className = "sep"; s.textContent = "/"; c.append(s, mk(p, acc)); }
   c.lastChild.classList.add("here");  // the folder you are in
-  document.title = cwd === "/" ? "SW2Transfer" : `${cwd} \u2013 SW2Transfer`;
+  document.title = cwd === "/" ? "SW2Transfer" : `${root.path === "/" ? cwd : root.name + cwd.slice(root.path.length)} \u2013 SW2Transfer`;
 }
+$("source").onchange = () => go($("source").value);
 $("mkdir").onclick = async () => { const n = prompt("Folder name"); if (!n) return; await guard(() => api("POST", "/api/mkdir", { path: join(cwd, n) })); refresh(); };
 
 // ---------------------------------------------------------------- transfers
@@ -586,8 +662,6 @@ function saveBlob(blob, name) {
 // The download is put together in the browser; past this size it would not
 // fit comfortably in memory (a single big file then uses a plain link).
 const BROWSER_MAX = 3.5 * 1073741824;
-// transfer.zip holds every file in memory at once, plus the zip itself.
-const ZIP_MAX = 1.5 * 1073741824;
 
 async function download(path, size) {
   const name = path.split("/").pop();
@@ -601,109 +675,230 @@ async function download(path, size) {
   } catch (e) { failXfer(x, e); }
 }
 
-// ---- transfer.zip: several selected items in one download.
-// Files are stored as they are (no compression: ROMs, images and saves are
-// mostly compressed already, and it keeps the zip quick to build).
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; }
-  return t;
-})();
-async function crc32(blob) {
-  let c = 0xFFFFFFFF;
-  for (let off = 0; off < blob.size; off += 8 << 20) {
-    const b = new Uint8Array(await blob.slice(off, off + (8 << 20)).arrayBuffer());
-    for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8);
+// ---------------------------------------------------------------- viewer
+// Pictures as themselves; anything else as text, coloured as Notepad++ does by
+// default for its language (from the extension), or as hex when it isn't text.
+// Only the start of a big file is shown, and no more of it can be loaded here:
+// download the file for the rest.
+const VIEW_TEXT_MAX = 1 << 20, VIEW_HEX_MAX = 64 << 10, VIEW_IMAGE_MAX = 64 << 20;
+const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp",
+                      ico: "image/x-icon", avif: "image/avif", svg: "image/svg+xml" };
+const extOf = (n) => { const i = n.lastIndexOf("."); return i > 0 ? n.slice(i + 1).toLowerCase() : ""; };
+const escHtml = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const words = (t) => new Set(t.split(/\s+/));
+const STR = (q) => `${q}(?:[^${q}\\\\\\n]|\\\\.)*${q}?`;
+const NUM = "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)[uUlLfF]*\\b";
+// Inside an XML/HTML tag: name, attributes, values.
+function xmlTag(t, emit) {
+  const re = /(<\/?[\w:.-]*|\/?>)|([\w:.-]+)|("[^"]*"?|'[^']*'?)|(=)/g;
+  let pos = 0, m;
+  while ((m = re.exec(t))) {
+    if (m.index > pos) emit("", t.slice(pos, m.index));
+    emit(m[1] ? "tag" : m[2] ? "attr" : m[3] ? "val" : "o", m[0]);
+    pos = re.lastIndex;
   }
-  return (c ^ 0xFFFFFFFF) >>> 0;
+  if (pos < t.length) emit("", t.slice(pos));
 }
-function dosTime(sec) {
-  const d = sec ? new Date(sec * 1000) : new Date();
-  if (d.getFullYear() < 1980) return [0, (1 << 5) | 1];
-  return [(d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
-          ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()];
-}
-// entries: [{ name: "a/b.txt" or "a/" (folder), blob, crc, mtime }]
-function buildZip(entries) {
-  const out = [], central = [], te = new TextEncoder();
-  let offset = 0;
-  for (const e of entries) {
-    const name = te.encode(e.name), size = e.blob ? e.blob.size : 0, [tm, dt] = dosTime(e.mtime);
-    const h = new DataView(new ArrayBuffer(30));
-    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);  // UTF-8 names
-    h.setUint16(8, 0, true); h.setUint16(10, tm, true); h.setUint16(12, dt, true);
-    h.setUint32(14, e.crc || 0, true); h.setUint32(18, size, true); h.setUint32(22, size, true);
-    h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
-    out.push(h, name); if (e.blob) out.push(e.blob);
-    const c = new DataView(new ArrayBuffer(46));
-    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
-    c.setUint16(10, 0, true); c.setUint16(12, tm, true); c.setUint16(14, dt, true);
-    c.setUint32(16, e.crc || 0, true); c.setUint32(20, size, true); c.setUint32(24, size, true);
-    c.setUint16(28, name.length, true); c.setUint32(38, e.blob ? 0 : 0x10, true); c.setUint32(42, offset, true);
-    central.push(c, name);
-    offset += 30 + name.length + size;
-  }
-  const cdSize = central.reduce((t, p) => t + p.byteLength, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
-  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
-  return new Blob([...out, ...central, end], { type: "application/zip" });
-}
+const C_KW = words("if else for while do switch case default break continue return goto sizeof typedef struct union enum class namespace using template typename public private protected virtual override final static const constexpr consteval volatile extern inline new delete this throw try catch finally operator friend explicit mutable register true false nullptr NULL import export from function var let async await yield of in instanceof typeof void with interface implements extends package super fn impl trait mod pub use match loop mut ref self Self where crate unsafe go defer chan select func type range elif fallthrough debugger undefined null static_assert noexcept alignas alignof decltype");
+const C_TY = words("int char short long float double bool boolean void unsigned signed size_t ssize_t ptrdiff_t uintptr_t intptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t u8 u16 u32 u64 u128 s8 s16 s32 s64 i8 i16 i32 i64 i128 f32 f64 usize isize str string String auto wchar_t char16_t char32_t byte Result Handle Thread Service Mutex vector map std Number Object Array Promise any");
+const LANGS = {
+  c: { name: "C, C++, JavaScript and similar", kw: C_KW, ty: C_TY, rules: [
+    ["//[^\\n]*", "c"], ["/\\*[\\s\\S]*?(?:\\*/|(?![\\s\\S]))", "c"], ["^[ \\t]*#[ \\t]*[a-zA-Z]+[^\\n]*", "p"],
+    [STR('"'), "s"], [STR("'"), "s"], ["`(?:[^`\\\\]|\\\\[\\s\\S])*`?", "s"], [NUM, "n"], ["[A-Za-z_$][\\w$]*", "id"], ["[-+*/%=&|^!~<>?:;,.(){}\\[\\]]", "o"]] },
+  py: { name: "Python", kw: words("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case"), rules: [
+    ["#[^\\n]*", "c"], ["[rRbBuUfF]{0,2}(?:\"\"\"[\\s\\S]*?(?:\"\"\"|(?![\\s\\S]))|'''[\\s\\S]*?(?:'''|(?![\\s\\S])))", "s3"], ["[rRbBuUfF]{0,2}" + STR('"'), "s"], ["[rRbBuUfF]{0,2}" + STR("'"), "s"],
+    ["^[ \\t]*@[\\w.]+", "p"], [NUM, "pn"], ["[A-Za-z_]\\w*", "id"], ["[-+*/%=&|^!~<>:;,.(){}\\[\\]@]", "o"]] },
+  sh: { name: "Shell", kw: words("if then else elif fi for while until do done case esac function in return exit export local readonly declare echo printf set unset source read shift cd test true false trap eval exec"), rules: [
+    ["(?:^|(?<=[ \\t;]))#[^\\n]*", "c"], [STR('"'), "s"], ["'[^']*'?", "s"], ["\\$\\{[^}\\n]*\\}?|\\$[\\w@#?*!$-]", "t"], [NUM, "n"], ["[A-Za-z_][\\w-]*", "id"], ["[|&;<>(){}\\[\\]=!]", "o"]] },
+  bat: { name: "Batch", ci: true, kw: words("echo set if else goto call exit for in do not exist defined errorlevel setlocal endlocal pause cls shift start equ neq lss leq gtr geq off on"), rules: [
+    ["^[ \\t]*(?:@?rem\\b|::)[^\\n]*", "c"], ["^[ \\t]*:\\w+", "p"], ["%[\\w~:]+%|%%?~?\\w", "t"], [STR('"'), "s"], [NUM, "n"], ["[A-Za-z_]\\w*", "id"], ["[|&<>()=@!]", "o"]] },
+  lua: { name: "Lua", kw: words("and break do else elseif end false for function goto if in local nil not or repeat return then true until while self"), rules: [
+    ["--\\[=*\\[[\\s\\S]*?(?:\\]=*\\]|(?![\\s\\S]))", "c"], ["--[^\\n]*", "c"], ["\\[\\[[\\s\\S]*?(?:\\]\\]|(?![\\s\\S]))", "s"], [STR('"'), "s"], [STR("'"), "s"], [NUM, "n"], ["[A-Za-z_]\\w*", "id"], ["[-+*/%^#=~<>;:,.(){}\\[\\]]", "o"]] },
+  ini: { name: "INI, CFG, TOML", kw: words("true false"), rules: [
+    ["^[ \\t]*[;#][^\\n]*", "c"], ["^[ \\t]*\\[[^\\]\\n]*\\]?", "sec"], ["^[ \\t]*[^=:\\n\\[;#][^=:\\n]*?(?=[ \\t]*[=:])", "key"], ["[=:]", "asg"], [STR('"'), "s"], [NUM, "n"], ["[A-Za-z_]\\w*", "id"]] },
+  json: { name: "JSON", kw: words("true false null"), rules: [
+    ["//[^\\n]*", "c"], ["\"(?:[^\"\\\\\\n]|\\\\.)*\"(?=\\s*:)", "jk"], [STR('"'), "s"], ["-?" + NUM, "n"], ["[A-Za-z_]\\w*", "id"], ["[{}\\[\\]:,]", "o"]] },
+  yaml: { name: "YAML", kw: words("true false null yes no on off True False Null"), rules: [
+    ["(?:^|(?<=[ \\t]))#[^\\n]*", "c"], ["^(?:---|\\.\\.\\.)", "p"], ["^[ \\t-]*[\\w .\\/\"'-]+?(?=:(?:[ \\t]|$))", "key"], [STR('"'), "s"], ["'[^'\\n]*'?", "s"], [NUM, "n"], ["[A-Za-z_]\\w*", "id"], ["[:\\-\\[\\]{},|>&*!]", "o"]] },
+  xml: { name: "XML, HTML", rules: [
+    ["<!--[\\s\\S]*?(?:-->|(?![\\s\\S]))", "c"], ["<!\\[CDATA\\[[\\s\\S]*?(?:\\]\\]>|(?![\\s\\S]))", "s"], ["<[?!][^>]*>?", "p"], ["</?[\\w:.-]+[^>]*>?", xmlTag], ["&#?\\w+;", "ent"]] },
+  css: { name: "CSS", kw: words("important"), rules: [
+    ["/\\*[\\s\\S]*?(?:\\*/|(?![\\s\\S]))", "c"], [STR('"'), "s"], [STR("'"), "s"], ["@[\\w-]+", "k"], ["#[0-9a-fA-F]{3,8}\\b", "n"], ["[\\w-]+(?=\\s*:[^:])", "key"], ["-?\\d*\\.?\\d+(?:[a-z%]+)?", "n"], ["[{}:;,>+~()\\[\\]]", "o"]] },
+  md: { name: "Markdown", rules: [
+    ["```[\\s\\S]*?(?:```|(?![\\s\\S]))", "s"], ["^#{1,6}[ \\t][^\\n]*", "k"], ["^>[^\\n]*", "c"], ["`[^`\\n]+`", "s"], ["!?\\[[^\\]\\n]*\\]\\([^)\\n]*\\)", "t"], ["^[ \\t]*(?:[-*+]|\\d+\\.)(?=[ \\t])", "o"], ["\\*\\*[^*\\n]+\\*\\*|__[^_\\n]+__", "o"]] },
+  text: { name: "Plain text", rules: null },
+};
+for (const l of Object.values(LANGS)) if (l.rules) l.re = new RegExp(l.rules.map((r) => "(" + r[0] + ")").join("|"), "gm");
+const LANG_BY_EXT = {};
+for (const [lang, exts] of Object.entries({
+  c: "c h cpp hpp cc cxx hh hxx inl cs java js mjs cjs ts jsx tsx go rs swift kt kts scala dart glsl vert frag comp hlsl shader m mm php groovy gradle zig",
+  py: "py pyw", sh: "sh bash zsh ksh fish command", bat: "bat cmd", lua: "lua",
+  ini: "ini cfg conf toml properties inf editorconfig gitconfig desktop", json: "json jsonc json5 webmanifest",
+  yaml: "yml yaml", xml: "xml html htm xhtml svg plist xaml xsd xsl vcxproj csproj", css: "css scss less", md: "md markdown",
+})) for (const e of exts.split(" ")) LANG_BY_EXT[e] = lang;
+for (const [k, l] of Object.entries(LANGS)) $("viewLang").add(new Option(l.name, k));
+// Readable extensions open as text even if their content looks binary.
+const TEXT_EXTS = new Set("txt text log csv tsv nfo diz srt ass ssa vtt sub rst tex asc me readme license lst cue m3u m3u8 pls gitignore gitattributes env".split(" "));
 
-// Ticked files and folders (with everything in them) as transfer.zip.
-async function downloadZip(items) {
-  const files = [], folders = [];
-  const walk = async (path, rel) => {
-    folders.push(rel + "/");
-    for (const e of (await api("GET", "/api/list", { path })).entries) {
-      const p = join(path, e.name), r = rel + "/" + e.name;
-      if (e.dir) await walk(p, r); else files.push({ path: p, name: r, size: e.size, mtime: e.modified });
+// Lines of HTML, each with its tokens' colours (tokens that cross lines are split).
+function highlight(text, lang) {
+  const out = []; let line = "";
+  const emit = (cls, t) => {
+    const parts = t.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (i) { out.push(line); line = ""; }
+      if (parts[i]) line += cls ? `<span class="h${cls}">${escHtml(parts[i])}</span>` : escHtml(parts[i]);
     }
   };
-  try {
-    for (const it of items) if (it.dir) await walk(it.path, it.name); else files.push({ path: it.path, name: it.name, size: it.size, mtime: it.modified });
-  } catch (e) { alert("Could not list the folders: " + e.message); return; }
-  const total = files.reduce((t, f) => t + f.size, 0);
-  if (total > ZIP_MAX && folders.length > 1) {
-    // Too big for a zip, and file-by-file downloads would lose the folders.
-    const q = (p) => `"${p.replace(/"/g, '\\"')}"`;
-    alert(`That is ${human(total)} in ${files.length} files across ${folders.length} folders: too much for one transfer.zip (the limit is 1.5 GB), and downloading the files one by one would lose the folders.\n\n` +
-          `Use the command-line client instead (Help has it), which keeps the folders:\n\n` +
-          `python3 sw2xfer.py --host ${location.hostname} download ${items.map((it) => q(it.path)).join(" ")} ~/Downloads\n\n` +
-          `or an FTP client (FTP is slower).`);
-    return;
-  }
-  if (total > ZIP_MAX) {
-    // Too big for a zip in memory: hand each file to the browser's own downloads
-    // (straight to disk, any size), one after another.
-    if (!confirm(`That is ${human(total)} in ${files.length} file${files.length === 1 ? "" : "s"}: too much for one transfer.zip (the limit is 1.5 GB).\n\nDownload the files one by one into your Downloads folder instead? Folders are not kept, and your browser may ask to allow several downloads. (The command-line client keeps folders.)`)) return;
-    const x = addXfer(`${files.length} file${files.length === 1 ? "" : "s"}, one by one`, total, false);
-    const signal = abortCtl.signal;
-    for (const f of files) {
-      if (signal.aborted) { failXfer(x, new Cancelled()); return; }
-      const a = document.createElement("a"); a.href = `/dl${enc(f.path)}?dl=1`; a.download = f.path.split("/").pop();
-      document.body.append(a); a.click(); a.remove();
-      x.done += f.size;
-      await new Promise((r) => setTimeout(r, 400));  // browsers drop downloads started too close together
+  const L = LANGS[lang];
+  if (!L || !L.re) emit("", text);
+  else {
+    const re = L.re; re.lastIndex = 0;
+    let pos = 0, m;
+    while ((m = re.exec(text))) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      if (m.index > pos) emit("", text.slice(pos, m.index));
+      let g = 1; while (m[g] === undefined) g++;
+      const kind = L.rules[g - 1][1];
+      if (typeof kind === "function") kind(m[0], emit);
+      else if (kind === "id") { const w = L.ci ? m[0].toLowerCase() : m[0]; emit(L.kw && L.kw.has(w) ? "k" : L.ty && L.ty.has(w) ? "t" : "", m[0]); }
+      else emit(kind, m[0]);
+      pos = re.lastIndex;
     }
-    x.state = "browser"; x.t1 = performance.now();
-    return;
+    if (pos < text.length) emit("", text.slice(pos));
   }
-  if (files.length + folders.length > 65535) { alert("That is too many files for one zip. Select less, or use the command-line client."); return; }
-  const x = addXfer("transfer.zip", total, false);
-  const signal = abortCtl.signal;
+  out.push(line);
+  return out;
+}
+function hexLines(b) {
+  const out = [], hx = (v, n) => v.toString(16).padStart(n, "0");
+  for (let o = 0; o < b.length; o += 16) {
+    let h = "", a = "";
+    for (let i = 0; i < 16; i++) {
+      if (o + i < b.length) { const v = b[o + i]; h += hx(v, 2) + " "; a += v >= 32 && v < 127 ? String.fromCharCode(v) : "."; }
+      else h += "   ";
+      if (i === 7) h += " ";
+    }
+    out.push(`<span class="hoff">${hx(o, 8)}</span>  ${h} <span class="hasc">${escHtml(a)}</span>`);
+  }
+  return out;
+}
+// Text unless it has NUL bytes or many control characters near the start.
+function looksBinary(b) {
+  if ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff)) return false;  // UTF-16
+  const n = Math.min(b.length, 8192); let odd = 0;
+  for (let i = 0; i < n; i++) { const v = b[i]; if (v === 0) return true; if (v < 32 && v !== 9 && v !== 10 && v !== 13 && v !== 12 && v !== 27) odd++; }
+  return odd > n / 10;
+}
+function decodeText(b) {
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(b.subarray(2));
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(b.subarray(2));
+  return new TextDecoder().decode(b).replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+}
+
+let viewFiles = [], viewAt = -1, viewSeq = 0, viewUrl = null, viewBytes = null, viewHex = false;
+async function viewGet(path, max, size) {
+  const opts = size > max ? { headers: { Range: `bytes=0-${max - 1}` } } : {};
+  let r = await fetch(`/dl${enc(path)}`, opts);
+  if (r.status === 401) { await ensureLogin(); r = await fetch(`/dl${enc(path)}`, opts); }
+  check(r);
+  return new Uint8Array(await r.arrayBuffer());
+}
+function viewShowCode(lines, cls, info) {
+  const wrap = localStorage.getItem("sw2t.wrap") === "1";
+  $("viewBody").innerHTML = `<div class="code ${cls}${wrap ? " wrap" : ""}">` + lines.map((l) => `<span class="l">${l}</span>`).join("") + "</div>";
+  $("viewInfo").textContent = info;
+}
+function viewRender() {
+  const f = viewFiles[viewAt], b = viewBytes, lang = $("viewLang").value;
+  const part = (max) => f.size > max ? `the first ${human(max)} of ${human(f.size)}: download the file for the rest` : human(f.size);
+  $("viewText").classList.toggle("on", !viewHex); $("viewHex").classList.toggle("on", viewHex);
+  $("viewLang").hidden = $("viewWrap").hidden = viewHex;
+  if (viewHex) { viewShowCode(hexLines(b.subarray(0, VIEW_HEX_MAX)), "hex", `Hex, ${part(VIEW_HEX_MAX)}`); return; }
+  viewShowCode(highlight(decodeText(b.subarray(0, VIEW_TEXT_MAX)), lang), "", `${LANGS[lang].name}, ${part(VIEW_TEXT_MAX)}`);
+}
+async function openViewer(path) {
+  viewFiles = shown.filter((e) => !e.dir);
+  viewAt = viewFiles.findIndex((e) => e.path === path);
+  if (viewAt < 0) return;
+  if (!$("viewDlg").open) $("viewDlg").showModal();
+  const seq = ++viewSeq, f = viewFiles[viewAt], ext = extOf(f.name);
+  $("viewName").textContent = f.name; $("viewName").title = f.path;
+  $("viewPrev").disabled = viewAt === 0; $("viewNext").disabled = viewAt === viewFiles.length - 1;
+  if (viewUrl) { URL.revokeObjectURL(viewUrl); viewUrl = null; }
+  viewBytes = null;
+  $("viewBody").innerHTML = `<div class="msg">Loading&hellip;</div>`; $("viewInfo").textContent = human(f.size);
+  const image = !!IMAGE_TYPES[ext];
+  for (const id of ["viewLang", "viewWrap", "viewText", "viewHex"]) $(id).hidden = image;
+  $("viewText").parentElement.hidden = image;
   try {
-    const { n, chunk } = settings();
-    const per = Math.max(1, Math.floor(n / Math.min(FILES_AT_ONCE, n)));  // connections per file
-    await parallel(files.length, Math.min(FILES_AT_ONCE, n), async (i) => {
-      const f = files[i];
-      f.blob = await fetchBlob(f.path, f.size, per, chunk, signal, (k) => { x.done += k; });
-      f.crc = await crc32(f.blob);
-    });
-    const entries = [...folders.map((name) => ({ name })), ...files].sort((a, b) => a.name.localeCompare(b.name));
-    saveBlob(buildZip(entries), "transfer.zip");
-    x.state = "done"; x.t1 = performance.now();
-  } catch (e) { failXfer(x, e); }
+    if (image) {
+      if (f.size > VIEW_IMAGE_MAX) { $("viewBody").innerHTML = `<div class="msg">This picture is too big to show here (${human(f.size)}; the limit is ${human(VIEW_IMAGE_MAX)}). Download it to see it.</div>`; return; }
+      const b = await viewGet(f.path, VIEW_IMAGE_MAX, f.size);
+      if (seq !== viewSeq) return;
+      viewUrl = URL.createObjectURL(new Blob([b], { type: IMAGE_TYPES[ext] }));
+      const box = document.createElement("div"); box.className = "pic";
+      const img = new Image(); img.src = viewUrl; img.alt = f.name; img.title = "Click for actual size";
+      img.onload = () => { if (seq === viewSeq) $("viewInfo").textContent = `${img.naturalWidth} × ${img.naturalHeight}, ${human(f.size)}`; };
+      img.onerror = () => { if (seq === viewSeq) $("viewBody").innerHTML = `<div class="msg">Your browser can't show this picture. Download it to see it.</div>`; };
+      img.onclick = () => box.classList.toggle("actual");
+      box.append(img); $("viewBody").replaceChildren(box);
+      return;
+    }
+    const b = await viewGet(f.path, VIEW_TEXT_MAX, f.size);
+    if (seq !== viewSeq) return;
+    viewBytes = b;
+    $("viewLang").value = LANG_BY_EXT[ext] || "text";
+    viewHex = !(LANG_BY_EXT[ext] || TEXT_EXTS.has(ext)) && looksBinary(b);
+    viewRender();
+  } catch (e) {
+    if (seq === viewSeq) $("viewBody").innerHTML = `<div class="msg">Can't show this file: ${escHtml(e.message)}</div>`;
+  }
+}
+$("viewLang").onchange = () => { if (viewBytes) viewRender(); };
+$("viewText").onclick = () => { viewHex = false; if (viewBytes) viewRender(); };
+$("viewHex").onclick = () => { viewHex = true; if (viewBytes) viewRender(); };
+$("viewWrap").onclick = () => {
+  const on = localStorage.getItem("sw2t.wrap") !== "1";
+  localStorage.setItem("sw2t.wrap", on ? "1" : "0");
+  const c = $("viewBody").querySelector(".code"); if (c) c.classList.toggle("wrap", on);
+};
+$("viewPrev").onclick = () => { if (viewAt > 0) openViewer(viewFiles[viewAt - 1].path); };
+$("viewNext").onclick = () => { if (viewAt < viewFiles.length - 1) openViewer(viewFiles[viewAt + 1].path); };
+$("viewDl").onclick = () => { const f = viewFiles[viewAt]; if (f) download(f.path, f.size); };
+$("viewClose").onclick = () => $("viewDlg").close();
+$("viewDlg").addEventListener("close", () => { viewSeq++; if (viewUrl) { URL.revokeObjectURL(viewUrl); viewUrl = null; } viewBytes = null; $("viewBody").innerHTML = ""; });
+$("viewDlg").addEventListener("keydown", (e) => {
+  if (e.target.tagName === "SELECT") return;
+  if (e.key === "ArrowLeft") { e.preventDefault(); $("viewPrev").click(); }
+  if (e.key === "ArrowRight") { e.preventDefault(); $("viewNext").click(); }
+});
+
+// ---- Download selected: several files each as a normal browser download
+// (into Downloads); anything with a folder in it as one zip that the Switch
+// streams (folders kept, any size, saved straight to disk by the browser).
+async function downloadFiles(files) {
+  const x = addXfer(`${files.length} files, one by one`, files.reduce((t, f) => t + f.size, 0), false);
+  const signal = abortCtl.signal;
+  for (const f of files) {
+    if (signal.aborted) { failXfer(x, new Cancelled()); return; }
+    const a = document.createElement("a"); a.href = `/dl${enc(f.path)}?dl=1`; a.download = f.name;
+    document.body.append(a); a.click(); a.remove();
+    x.done += f.size;
+    await new Promise((r) => setTimeout(r, 400));  // browsers drop downloads started too close together
+  }
+  x.state = "browser"; x.t1 = performance.now();
+}
+async function downloadZip(items) {
+  const dir = items[0].path.slice(0, items[0].path.lastIndexOf("/")) || "/";
+  const name = (items.length === 1 ? items[0].name : "transfer") + ".zip";
+  let z;
+  try { z = await api("GET", "/api/zip", { dir, names: items.map((e) => e.name).join("\n") }); }
+  catch (e) { alert("Couldn't make the zip: " + e.message); return; }
+  const x = addXfer(name, z.size, false);
+  const a = document.createElement("a"); a.href = `/zip/${z.token}/${encodeURIComponent(name)}`; a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  x.done = z.size; x.state = "browser"; x.t1 = performance.now();
 }
 
 async function cancelEverything() {
@@ -729,6 +924,7 @@ for (const t of [document.body]) {
   t.addEventListener("dragleave", (e) => { if (e.target === drop || !e.relatedTarget) drop.classList.remove("over"); });
   t.addEventListener("drop", async (e) => {
     e.preventDefault(); drop.classList.remove("over");
+    if (cwdRO) { alert("This folder is read-only."); return; }
     const base = cwd;
     const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
     if (!entries.length) { for (const f of e.dataTransfer.files) queueUpload(f, join(base, f.name)); return; }
@@ -757,9 +953,11 @@ const selected = new Map();  // path -> entry
 function selUpdate() {
   const n = selected.size, files = [...selected.values()].filter((e) => !e.dir).length;
   $("selCount").textContent = n ? `${n} selected` : "Tick items to download, copy, move or delete several at once";
-  for (const id of ["selCopy", "selMove", "selDelete"]) $(id).disabled = !n;
+  const ro = [...selected.values()].some((e) => e.ro);
+  $("selCopy").disabled = !n;
+  for (const id of ["selMove", "selDelete"]) { $(id).disabled = !n || ro; $(id).title = ro ? "Read-only items can be copied or downloaded, not moved or deleted" : ""; }
   $("selDownload").disabled = !n;
-  $("selDownload").title = n === 1 && files === 1 ? "Downloads the selected file" : n ? "Downloads everything selected as transfer.zip (folders with everything in them)" : "Select files or folders to download";
+  $("selDownload").title = n === 1 && files === 1 ? "Downloads the selected file" : files === n ? "Downloads each selected file into your Downloads folder" : n ? "Downloads everything selected as one zip, folders kept" : "Select files or folders to download";
   $("selAll").checked = shown.length > 0 && shown.every((e) => selected.has(e.path));
   $("selAll").indeterminate = n > 0 && !$("selAll").checked;
 }
@@ -770,7 +968,8 @@ $("selAll").onchange = () => {
 $("selDownload").onclick = () => {
   const items = [...selected.values()];
   if (items.length === 1 && !items[0].dir) download(items[0].path, items[0].size);  // one file: as itself
-  else if (items.length) downloadZip(items);
+  else if (items.some((e) => e.dir)) downloadZip(items);  // folders: one zip, folders kept
+  else if (items.length) downloadFiles(items);
 };
 $("selDelete").onclick = async () => {
   const items = [...selected.values()];
@@ -787,7 +986,7 @@ $("selCopy").onclick = () => pickFolder("copy");
 // Folder picker: click through folders, then Move here / Copy here.
 let pick = { mode: "move", dir: "/" };
 async function pickFolder(mode) {
-  pick = { mode, dir: cwd };
+  pick = { mode, dir: cwdRO ? "/" : cwd };  // nothing goes into a read-only folder
   const n = selected.size;
   $("pickTitle").textContent = `${mode === "move" ? "Move" : "Copy"} ${n} item${n > 1 ? "s" : ""} to\u2026`;
   $("pickOk").textContent = mode === "move" ? "Move here" : "Copy here";
@@ -799,7 +998,7 @@ const blocked = (p) => [...selected.values()].some((e) => e.dir && (p === e.path
 async function pickShow() {
   const list = $("pickList");
   let ents = [];
-  try { ents = (await api("GET", "/api/list", { path: pick.dir })).entries.filter((e) => e.dir); }
+  try { ents = (await api("GET", "/api/list", { path: pick.dir })).entries.filter((e) => e.dir && !e.ro); }
   catch (e) { list.innerHTML = `<div class="off">Cannot list: ${e.message}</div>`; return; }
   ents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
   list.innerHTML = "";
@@ -914,6 +1113,7 @@ $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" 
 // The login box cannot be dismissed with Esc: nothing works without it.
 $("loginDlg").addEventListener("cancel", (e) => e.preventDefault());
 api("GET", "/api/info", {}).then((j) => {
+  sources = [{ path: "/", name: "SD card" }, ...(j.sources || [])]; fillSources(); crumbs();
   $("logout").hidden = !j.auth; $("bgBadge").hidden = !j.background;
   document.querySelectorAll(".ftpHost").forEach((e) => { e.textContent = location.hostname; });
   if (j.ftp) document.querySelectorAll(".ftpPort").forEach((e) => { e.textContent = j.ftp; });

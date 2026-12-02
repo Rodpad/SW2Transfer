@@ -54,6 +54,8 @@ bool removeFile(const std::string& path, std::string& err);
 bool removeDir(const std::string& path, bool recursive, std::string& err);
 bool rename(const std::string& from, const std::string& to, std::string& err);
 int64_t freeSpace();  // -1 if unknown
+// The read-only views beside the SD card (sysfs.h): every change is refused.
+bool readOnly(const std::string& path);
 extern void (*logHook)(const char*);
 
 }  // namespace vfs

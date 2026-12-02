@@ -7,6 +7,7 @@
 // command line and the log file (sdmc:/switch/sw2transfer/plugin-log.txt) are
 // the only way to see what it does.
 #include "net.h"
+#include "sysfs.h"
 #include "ops.h"
 #include "auth.h"
 #include <switch.h>
@@ -96,6 +97,7 @@ static time_t settingsTime(const char* path) {
 int main(int, char**) {
   Handle ready;
   if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
+  sysfs::captureRoot();  // before fsInitialize turns the bootstrap's FS root into the shared session
 
   FsFileSystem sd;
   if (R_FAILED(fsInitialize()) || R_FAILED(fsOpenSdCardFileSystem(&sd))) {

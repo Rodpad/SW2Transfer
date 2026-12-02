@@ -188,6 +188,28 @@ python3 sw2xfer.py --host <switch-ip> rm -r /path/old
 python3 sw2xfer.py --host <switch-ip> mv /path/a /path/b
 ```
 
+## Firmware, NAND and game card (read only)
+
+Besides the SD card, the web page's source menu has three read-only sources
+(not folders on the SD card):
+
+| Source | Path (command line, FTP) | What it holds |
+|---|---|---|
+| Firmware | `/:firmware` | The installed system titles: `<title id>/exefs` (a system program's code), `<title id>/romfs`, `raw/<title id>_<content id>.nca` (the NCAs as stored, encrypted), `index.txt` (every title) and `probe.txt` (how each was opened) |
+| NAND (system) | `/:nand` | The NAND SYSTEM partition as stored (`Contents`, `save`, ...) |
+| Game card | `/:gamecard` | The inserted game card's partitions (`update`, `normal`, `secure`, `logo`) |
+
+You can browse, download and copy from them, by web page, command line or FTP.
+Nothing in them can be uploaded, renamed, moved or deleted. What opens depends
+on what the console allows, and `/:firmware/probe.txt` lists every attempt.
+ExeFS opens through kaiHEN's loader root in the app. The background plugin has
+no HEN session; it tries the FS root kaiHEN's bootstrap gave it, and its own
+`fsp-ldr` session, instead.
+The files are personal to your console (certificates included): don't share them.
+
+The system title part follows [NS2-FWFTP](https://github.com/onijuiku-rgb/NS2-FWFTP)
+(MIT licence, Copyright (c) 2026 Onijuiku_).
+
 ## HTTP API
 
 | Request | Effect |

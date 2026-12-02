@@ -1,5 +1,6 @@
 #include "net.h"
 #include "ops.h"
+#include "zipstream.h"
 #include <set>
 #include <new>
 #ifdef __SWITCH__
@@ -317,6 +318,7 @@ static std::shared_ptr<Buf> takeBuf() {
 static void giveBuf(std::shared_ptr<Buf> b) {
   if (b->job && !b->job->done) return;  // still owned by a disk job; let it go
   b->job.reset(); b->len = b->pos = 0; b->state = Buf::EMPTY;
+  b->crcs.clear(); b->err.clear(); b->posted = false;
   std::lock_guard<std::mutex> lk(poolMu);
 #ifdef SW2_PLUGIN
   bufPool.push_back(b);  // the plugin keeps every buffer it has
@@ -360,7 +362,7 @@ void Pump::reset() {
   for (auto& b : q) giveBuf(b);
   q.clear();
   if (stat) { transferDetach(stat); stat.reset(); }
-  file.reset();
+  file.reset(); zip.reset();
   mem.clear(); memPos = 0;
   mode = NONE; nextOff = 0; remaining = -1; srcEnd = false; failed = false; error.clear(); moved = 0;
 }
@@ -369,6 +371,11 @@ void Pump::sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st) {
   reset(); mode = SEND_FILE; file = f; stat = st; nextOff = off;
   if (len < 0) { int64_t s = vfs::size(f.get()); len = s > off ? s - off : 0; }
   remaining = len; srcEnd = len == 0;
+  tick();
+}
+void Pump::sendZip(std::shared_ptr<zipstream::Stream> z, TransferRef st) {
+  reset(); mode = SEND_ZIP; zip = z; stat = st; nextOff = 0;
+  remaining = z->zip->total; srcEnd = remaining == 0;
   tick();
 }
 void Pump::recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre, size_t preLen) {
@@ -419,6 +426,33 @@ void Pump::tick() {
       nextOff += n; remaining -= n;
       if (remaining == 0) srcEnd = true;
     }
+  } else if (mode == SEND_ZIP) {
+    for (auto& b : q) {
+      if (b->state == Buf::DISK && b->job->done.load(std::memory_order_acquire)) {
+        if (b->result < 0) { failed = true; error = b->err; }
+        else { b->pos = 0; b->state = Buf::FULL; }
+      }
+    }
+    // CRCs are filled in strictly in stream order, before a buffer is sent.
+    for (auto& b : q) {
+      if (b->state != Buf::FULL) break;
+      if (!b->posted) { zip->post(b->fileOff, b->data.data(), b->len, b->crcs); b->posted = true; }
+    }
+    while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { giveBuf(q.front()); q.pop_front(); }
+    // Twice the usual read-ahead: a buffer may hold many small files.
+    while (!failed && !srcEnd && remaining > 0 && q.size() < 2 * NBUF) {
+      auto b = takeBuf();
+      if (!b) break;
+      size_t n = (size_t)std::min<int64_t>(CHUNK, remaining);
+      b->fileOff = nextOff; b->len = n; b->state = Buf::DISK; b->posted = false;
+      std::shared_ptr<Buf> bb = b; auto zz = zip;
+      b->job = diskSubmit([bb, zz] {
+        bb->result = zz->fill(bb->fileOff, bb->data.data(), bb->len, bb->crcs, bb->err) ? (int64_t)bb->len : -1;
+      });
+      q.push_back(b);
+      nextOff += n; remaining -= n;
+      if (remaining == 0) srcEnd = true;
+    }
   } else if (mode == RECV_FILE) {
     // A filling buffer becomes a write when full or when the source ended.
     if (!q.empty() && q.back()->state == Buf::FILLING && (q.back()->len == CHUNK || srcEnd)) {
@@ -437,6 +471,7 @@ short Pump::events() const {
   switch (mode) {
     case SEND_MEM: return memPos < mem.size() ? POLLOUT : 0;
     case SEND_FILE: return (!q.empty() && q.front()->state == Buf::FULL) ? POLLOUT : 0;
+    case SEND_ZIP: return (!q.empty() && q.front()->state == Buf::FULL && q.front()->posted) ? POLLOUT : 0;
     case RECV_FILE:
       if (srcEnd) return 0;
       if (!q.empty() && q.back()->state == Buf::FILLING) return POLLIN;
@@ -493,8 +528,8 @@ void Pump::onWritable(int fd) {
     }
     return;
   }
-  if (mode != SEND_FILE) return;
-  while (!q.empty() && q.front()->state == Buf::FULL) {
+  if (mode != SEND_FILE && mode != SEND_ZIP) return;
+  while (!q.empty() && q.front()->state == Buf::FULL && (mode == SEND_FILE || q.front()->posted)) {
     auto& b = q.front();
     if (b->pos < b->len) {
       ssize_t n = send(fd, b->data.data() + b->pos, b->len - b->pos, 0);
