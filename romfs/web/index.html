@@ -247,9 +247,15 @@ cwd = cwd.replace(/^\/@(firmware|nand-system|gamecard)(?=\/|$)/, (m, n) => "/:" 
 // Sources: the SD card ("/"), and the console's read-only ones from /api/info.
 let sources = [{ path: "/", name: "SD card" }];
 const srcOf = (p) => sources.find((s) => s.path !== "/" && (p === s.path || p.startsWith(s.path + "/"))) || sources[0];
+// The NAND and the game card open only while the SW2Transfer app is open on the
+// Switch: the background plugin, which serves when the app is closed, can't.
+let servedBy = "";   // "app" or "plugin", from /api/info
+let sawApp = false;  // the app served this page at some point
+let waitingForApp = false;  // the listing says to open the app
+let sourcesKey = "";
 function fillSources() {
   const sel = $("source"); sel.innerHTML = "";
-  for (const so of sources) sel.add(new Option(so.name, so.path));
+  for (const so of sources) sel.add(new Option(so.name + (so.needsApp && servedBy === "plugin" ? " (needs the app)" : ""), so.path));
   sel.value = srcOf(cwd).path; sel.hidden = sources.length < 2;
 }
 try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
@@ -293,7 +299,7 @@ async function api(method, ep, params, retried) {
   const r = await fetch(ep + "?" + new URLSearchParams(params), { method });
   if (r.status === 401 && !retried) { await ensureLogin(); return api(method, ep, params, true); }
   const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
-  if (!r.ok || j.ok === false) throw new Error(j.error || "HTTP " + r.status);
+  if (!r.ok || j.ok === false) { const e = new Error(j.error || "HTTP " + r.status); e.needsApp = !!j.needsApp; throw e; }
   return j;
 }
 
@@ -347,8 +353,10 @@ async function refresh() {
     cwdRO = !!j.readOnly;
     try { localStorage.setItem("sw2t.cwd", cwd); } catch (e) {}
     listing = j.entries;
+    waitingForApp = false;
     render();
   } catch (err) {
+    waitingForApp = !!err.needsApp;
     header();
     listing = []; shown = [];
     const list = $("list");
@@ -362,13 +370,35 @@ async function refresh() {
       tr.append(document.createElement("td"), name); list.append(tr);
     }
     const tr = document.createElement("tr"), td = document.createElement("td");
-    td.className = "empty"; td.colSpan = 6; td.textContent = "Cannot list: " + err.message;
+    td.className = "empty"; td.colSpan = 6;
+    if (err.needsApp) {
+      const what = srcOf(cwd).name;
+      td.innerHTML = `<b></b><br><span></span>`;
+      td.firstChild.textContent = sawApp ? "The SW2Transfer app was closed on the Switch." : "Open the SW2Transfer app on the Switch.";
+      td.lastChild.textContent = (sawApp ? `${what} can only be browsed while the app is open. Open it again` : `${what} can only be browsed while the app is open: the background plugin, which serves while the app is closed, can't open it. Open the app`) +
+        " and this folder opens by itself.";
+    } else td.textContent = "Cannot list: " + err.message;
     tr.append(td); list.append(tr);
     selUpdate();
   }
   crumbs();
-  api("GET", "/api/info", {}).then((j) => { $("free").textContent = j.free >= 0 ? human(j.free) + " free on SD" : ""; }).catch(() => {});
+  api("GET", "/api/info", {}).then(gotInfo).catch(() => {});
 }
+// Who serves: the app while it is open, the background plugin otherwise (same
+// address). Checked every few seconds, so a folder that needs the app opens
+// when the app does, and says so when the app closes.
+function gotInfo(j) {
+  $("free").textContent = j.free >= 0 ? human(j.free) + " free on SD" : "";
+  const by = j.background ? "plugin" : "app";
+  const was = servedBy;
+  servedBy = by;
+  if (by === "app") sawApp = true;
+  $("bgBadge").hidden = by !== "plugin";
+  const key = by + JSON.stringify(j.sources || []);  // rebuilt only on a change (an open menu would close)
+  if (key !== sourcesKey) { sourcesKey = key; sources = [{ path: "/", name: "SD card" }, ...(j.sources || [])]; fillSources(); }
+  if (was && was !== by && (waitingForApp || srcOf(cwd).needsApp)) refresh();
+}
+setInterval(() => { if (!document.hidden) api("GET", "/api/info", {}).then(gotInfo).catch(() => {}); }, 3000);
 function render() {
   const list = $("list");
   header();
@@ -1115,8 +1145,8 @@ $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" 
 // The login box cannot be dismissed with Esc: nothing works without it.
 $("loginDlg").addEventListener("cancel", (e) => e.preventDefault());
 api("GET", "/api/info", {}).then((j) => {
-  sources = [{ path: "/", name: "SD card" }, ...(j.sources || [])]; fillSources(); crumbs();
-  $("logout").hidden = !j.auth; $("bgBadge").hidden = !j.background;
+  gotInfo(j); crumbs();
+  $("logout").hidden = !j.auth;
   document.querySelectorAll(".ftpHost").forEach((e) => { e.textContent = location.hostname; });
   if (j.ftp) document.querySelectorAll(".ftpPort").forEach((e) => { e.textContent = j.ftp; });
   else $("ftpHelp").textContent = "FTP is not available right now: port 6700 is in use on the Switch.";

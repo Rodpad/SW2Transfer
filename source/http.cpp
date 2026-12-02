@@ -395,6 +395,21 @@ struct HttpConn : Conn {
       respond(200, "text/plain; charset=utf-8", statusText());
       return finishRequest();
     }
+    if (method == "POST" && reqPath == "/api/pause") {  // the app opened: it serves while it is open
+      drainBody();
+      if (!local) { error(403, "only from the console itself"); return finishRequest(); }
+#ifdef SW2_PLUGIN
+      bool busy = false;
+      for (auto& x : transfersActive(3.0)) if (!x->cancelled) busy = true;
+      if (busy) { respond(409, "application/json", "{\"ok\":false,\"busy\":true,\"error\":\"transfers in progress\"}"); return finishRequest(); }
+      logf("the SW2Transfer app opened: it serves while it is open");
+      g_pauseRequested = true;
+      respond(200, "application/json", "{\"ok\":true}");
+#else
+      error(404, "not the background plugin");
+#endif
+      return finishRequest();
+    }
     if (method == "POST" && (reqPath == "/api/reload" || reqPath == "/api/stop")) {
       drainBody();
       if (!local) { error(403, "only from the console itself"); return finishRequest(); }
@@ -472,7 +487,7 @@ struct HttpConn : Conn {
     if (reqPath == "/api/info") {
       int64_t fr = vfs::freeSpace();
       std::string src;
-      for (auto& so : sysfs::sources()) src += std::string(src.empty() ? "" : ",") + "{\"path\":" + jsonStr(so.path) + ",\"name\":" + jsonStr(so.name) + "}";
+      for (auto& so : sysfs::sources()) src += std::string(src.empty() ? "" : ",") + "{\"path\":" + jsonStr(so.path) + ",\"name\":" + jsonStr(so.name) + (so.needsApp ? ",\"needsApp\":true" : "") + "}";
       respond(200, "application/json", std::string("{\"name\":\"SW2Transfer\",\"version\":") + jsonStr(g_appVersion) + ",\"free\":" + std::to_string(fr) +
                                              ",\"auth\":" + (auth::enabled() ? "true" : "false") + ",\"ftp\":" + std::to_string(g_ftpPort.load()) + ",\"sources\":[" + src + "]" +
 #ifdef SW2_PLUGIN
@@ -486,7 +501,8 @@ struct HttpConn : Conn {
       // Listing goes through the disk pool so a big folder never stalls others.
       async([path](bool ka) {
         std::vector<vfs::Entry> ents; std::string err;
-        if (!vfs::list(path, ents, err)) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
+        if (!vfs::list(path, ents, err))
+          return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
         std::string s = "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"readOnly\":" + (vfs::readOnly(path) ? "true" : "false") + ",\"entries\":[";
         for (size_t i = 0; i < ents.size(); i++) {
           if (i) s += ",";

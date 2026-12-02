@@ -8,7 +8,6 @@
 // the only way to see what it does.
 #include "net.h"
 #include "sysfs.h"
-#include "handover.h"
 #include "ops.h"
 #include "auth.h"
 #include <switch.h>
@@ -96,9 +95,8 @@ static time_t settingsTime(const char* path) {
 }
 
 int main(int, char**) {
-  Handle ready, control;
-  // With a service published through HEN: the app hands us HEN's sessions through it (handover.cpp).
-  if (R_FAILED(pluginRuntimeInitializeWithService(&ready, &control))) return 1;
+  Handle ready;
+  if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
   sysfs::captureRoot();  // before fsInitialize turns the bootstrap's FS root into the shared session
 
   FsFileSystem sd;
@@ -136,7 +134,6 @@ int main(int, char**) {
     logf("cores allowed 0x%llx, memory used %llu of %llu KB, clock %lld", (unsigned long long)mask,
          (unsigned long long)(used >> 10), (unsigned long long)(total >> 10), (long long)time(nullptr));
   }
-  handoverStart(control);  // before ready: HEN lists the service only if we are ready in time
   // Ready as soon as our own setup is done; the network may come up later.
   svcSignalEvent(ready);
   logf("ready signalled");
@@ -148,15 +145,43 @@ int main(int, char**) {
   bool serving = false;
   std::string lastErr;
   int tick = 0;
+  // While the SW2Transfer app is open it serves instead (it can open the NAND
+  // and the game card; this plugin can't): it asks with /api/pause, we let go
+  // of the ports, and take them back once they are free again (the app closed).
+  // A file from the app stops us meanwhile (the app's panel: Stop, Uninstall).
+  static const char* STOP_FILE = "sdmc:/switch/sw2transfer/plugin-stop";
+  remove(STOP_FILE);
+  bool paused = false;
+  u64 pausedAt = 0;
   for (;;) {
+    if (g_pauseRequested) {
+      g_pauseRequested = false;
+      sleepMs(300);  // the answer leaves first
+      serverStop();
+      serving = false;
+      paused = true;
+      pausedAt = armGetSystemTick();
+      lastErr.clear();
+      logf("paused while the app serves");
+    }
     if (!serving) {
+      if (paused) {
+        struct stat st;
+        if (stat(STOP_FILE, &st) == 0) { remove(STOP_FILE); logf("stop requested by the app"); break; }
+        // The app binds the ports at once; until it has, they are still free.
+        if (armTicksToNs(armGetSystemTick() - pausedAt) < 8000000000ULL) { sleepMs(500); continue; }
+      }
       std::string err;
       serving = serverStart(cfg, makeHttpConn, err, makeFtpConn);
-      if (serving) { logf("serving: HTTP %d", cfg.httpPort); lastErr.clear(); }
-      else {
-        if (err != lastErr) logf("cannot start yet: %s", err.c_str());  // e.g. no network yet, or the app has the port
+      if (serving) {
+        logf(paused ? "the app closed: serving again, HTTP %d" : "serving: HTTP %d", cfg.httpPort);
+        if (paused) { auth::init(SETTINGS); settingsSeen = settingsTime(SETTINGS); }  // the password may have changed in the app
+        paused = false;
+        lastErr.clear();
+      } else {
+        if (err != lastErr && !paused) logf("cannot start yet: %s", err.c_str());  // e.g. no network yet, or the app has the port
         lastErr = err;
-        sleepMs(2000);
+        sleepMs(paused ? 1000 : 2000);
         continue;
       }
     }
@@ -180,9 +205,11 @@ int main(int, char**) {
   // Transfers in progress are cancelled (unfinished uploads removed) while
   // the server still runs, so their connections see it and close.
   sleepMs(300);
-  cancelAll("stop");
-  sleepMs(1500);
-  serverStop();
+  if (serving) {
+    cancelAll("stop");
+    sleepMs(1500);
+    serverStop();
+  }
   opsStop();  // waits for the clean-up of unfinished uploads
   logf("stopped until the console restarts");
   socketExit();

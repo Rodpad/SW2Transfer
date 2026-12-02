@@ -89,6 +89,7 @@ std::atomic<int> g_connections{0};
 const int MAX_CONNECTIONS = SW2_MAX_CONNECTIONS;
 std::atomic<bool> g_listenerBroken{false};
 std::atomic<bool> g_stopRequested{false};
+std::atomic<bool> g_pauseRequested{false};
 std::atomic<int> g_ftpPort{0};
 std::string g_sockMode;
 double g_startedAt = 0;

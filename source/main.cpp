@@ -19,7 +19,6 @@
 #include <png.h>
 #include <math.h>
 #include "net.h"
-#include "sysfs.h"
 #include "ops.h"
 #include "auth.h"
 
@@ -78,9 +77,12 @@ static std::string human(double n) {
 
 // ---------------------------------------------------------------- background plugin
 // The kaiHEN plugin build of SW2Transfer (plugin/plugin_main.cpp) serves
-// transfers from startup, also while games run. When it is running, this app
-// does not start a server of its own: it shows the plugin's activity (polled
-// from 127.0.0.1:6967/api/status) and passes on Password, Cancel all and Stop.
+// transfers from startup, also while games run. When this app opens, it asks
+// the plugin to let it serve while it is open (/api/pause): only the app can
+// open the NAND and the game card. The plugin serves again once the app has
+// closed. While the plugin has transfers in progress it says no; then the app
+// shows the plugin's activity (polled from 127.0.0.1:6967/api/status), passes
+// on Password, Cancel all and Stop, and asks again when they have finished.
 // The panel (A) installs, updates, stops and removes it.
 static const char* PLUGIN_DIR = "sdmc:/kaihen/plugins";
 static const char* PLUGIN_PATH = "sdmc:/kaihen/plugins/sw2transfer.nso";
@@ -222,6 +224,36 @@ static bool installPlugin(const std::string& bytes, std::string& err) {
   if (!ok) { remove(tmp.c_str()); err = "writing the plugin failed"; return false; }
   if (FILE* r = fopen(PLUGIN_RECORD, "w")) { fputs(g_buildLabel, r); fclose(r); }  // the bundled plugin is this app's build
   return true;
+}
+// Asks the plugin to let this app serve while it is open, and waits until it
+// has let go of the port. 1: done; 0: it has transfers in progress (ask again
+// later); -1: it can't (an older plugin) or didn't.
+static int pausePlugin() {
+  std::string b;
+  int code = localHttp("POST", "/api/pause", b, 3000);
+  if (code == 409) return 0;
+  if (code != 200) return -1;
+  for (int i = 0; i < 50; i++) {  // up to 5 s
+    if (localHttp("GET", "/api/info", b, 500) == -1) return 1;
+    svcSleepThread(100000000ULL);
+  }
+  return -1;
+}
+// Stops the plugin while it waits for this app to close: it watches for this
+// file (it has no port open to ask).
+static const char* PLUGIN_STOP_FILE = "sdmc:/switch/sw2transfer/plugin-stop";
+static bool stopPausedPlugin(std::string& err) {
+  FILE* f = fopen(PLUGIN_STOP_FILE, "w");
+  if (!f) { err = "cannot write the request"; return false; }
+  fclose(f);
+  struct stat st;
+  for (int i = 0; i < 40; i++) {  // up to 4 s; it looks every 0.5 s
+    svcSleepThread(100000000ULL);
+    if (stat(PLUGIN_STOP_FILE, &st) != 0) return true;
+  }
+  remove(PLUGIN_STOP_FILE);
+  err = "the plugin did not answer";
+  return false;
 }
 // Asks the running plugin to stop and waits until it no longer answers.
 static bool stopPlugin(std::string& err) {
@@ -372,6 +404,7 @@ static void drawHelp(const std::string& host, int port) {
 // Background plugin panel (A on the main screen).
 struct PluginPanel {
   bool running = false, installed = false, upToDate = false, stoppedHere = false;
+  bool paused = false;  // running, but waiting while this app serves
   std::string version, sockets;  // of the running plugin
   std::string installedVersion;  // what the app recorded when it installed it ("" unknown)
   double uptime = 0, stopAsk = 0, removeAsk = 0;
@@ -388,13 +421,14 @@ static void drawPluginPanel(const PluginPanel& st) {
   const char* about[] = {
     "The plugin runs SW2Transfer in the background from the moment the console starts, also while a game",
     "is running, so this app does not need to be open. It serves at the same address, with the same password.",
-    "While it runs, this app shows what it is doing; Password and Cancel all work as usual.",
+    "While this app is open it serves instead (only the app can open the NAND and the game card); the plugin carries on when it closes.",
     "It is a kaiHEN plugin (/kaihen/plugins/sw2transfer.nso), and uses somewhat less memory than this app.",
   };
   for (auto l : about) { gfx::text(l, X, y, 20, MUTED); y += 32; }
   y += 20;
   std::string state; gfx::Color col = MUTED;
   if (st.running) { state = "Running"; col = GREEN; }
+  else if (st.paused) { state = "Running: waiting while this app is open"; col = GREEN; }
   else if (st.installed && st.stoppedHere) { state = "Stopped until the console restarts"; col = ACCENT; }
   else if (st.installed) { state = "Installed: it starts when the console restarts"; col = BLUE; }
   else state = "Not installed";
@@ -416,8 +450,8 @@ static void drawPluginPanel(const PluginPanel& st) {
   struct A { const char* key; const char* what; bool show; };
   A acts[] = {
     {"A", st.installed ? "Update the plugin" : "Install the plugin (it starts when the console restarts)", !st.installed || !st.upToDate},
-    {"X", "Stop it until the console restarts (until then, transfers need this app open)", st.running},
-    {"Y", "Uninstall it (transfers then need this app open)", st.installed || st.running},
+    {"X", "Stop it until the console restarts (until then, transfers need this app open)", st.running || st.paused},
+    {"Y", "Uninstall it (transfers then need this app open)", st.installed || st.running || st.paused},
     {"B", "Close", true},
   };
   const u64 codes[] = {HidNpadButton_A, HidNpadButton_X, HidNpadButton_Y, HidNpadButton_B};
@@ -516,15 +550,6 @@ int main(int, char**) {
   vfs::init("");
   auth::init("sdmc:/switch/sw2transfer/settings.json");
   logf("password: %s", auth::enabled() ? "on" : "off");
-  // The background plugin can't get HEN's sessions itself (kaiHEN gives them
-  // only to programs hbloader starts): hand it copies of ours, so it can open
-  // the NAND, the game card and ExeFS too, until the console restarts.
-  SysThread handover;
-  handover.start([] {
-    std::string said;
-    sysfs::handoverToPlugin(said);
-    logf("plugin handover: %s", said.c_str());
-  }, 0x8000);
 
   ServerConfig cfg;
   std::string err;
@@ -547,8 +572,23 @@ int main(int, char**) {
     if (!pluginMode) logf("start: %s", code == -1 ? "no background plugin" : code == -2 ? "port 6967 open but not answering (a stuck plugin?)"
                                                     : ("port 6967 answered " + std::to_string(code) + ", not as the plugin").c_str());
   }
+  bool pluginPaused = false;  // the plugin waits while this app serves
+  int pauseAnswer = -1;       // 0: the plugin was busy, ask again
+  auto takeOver = [&]() {     // serve here while the app is open
+    pauseAnswer = pausePlugin();
+    if (pauseAnswer != 1) { logf(pauseAnswer == 0 ? "the background plugin has transfers in progress: showing its activity until they finish"
+                                                  : "the background plugin can't pause (an older version?): showing its activity"); return false; }
+    startServer();
+    pluginMode = false;
+    pluginPaused = true;
+    { std::lock_guard<std::mutex> lk(view.mu); view.refused = 0; }
+    logf("serving here while the app is open; the background plugin waits");
+    return true;
+  };
+  if (pluginMode) takeOver();
   if (pluginMode) { logf("the background plugin is running: showing its activity"); pollPlugin(view); }
-  else startServer();
+  else if (!serving) startServer();
+  double lastPauseAsk = nowSec();
   const std::string bundledPlugin = readWhole(PLUGIN_BUNDLED);
   PluginPanel panel;
   auto refreshPanel = [&]() {
@@ -612,6 +652,9 @@ int main(int, char**) {
       if (wasRunning) {
         ok = stopPlugin(e);
         if (ok) { pluginMode = false; panel.stoppedHere = true; logf("background plugin stopped from the Switch"); startServer(); }
+      } else if (pluginPaused) {
+        ok = stopPausedPlugin(e);
+        if (ok) { pluginPaused = false; panel.stoppedHere = true; logf("background plugin stopped from the Switch"); }
       }
       if (ok && del && remove(PLUGIN_PATH) != 0 && fileExists(PLUGIN_PATH)) { ok = false; e = "could not delete it"; }
       if (ok && del) remove(PLUGIN_RECORD);
@@ -636,17 +679,23 @@ int main(int, char**) {
         } else say("Could not install the plugin: " + e, true, 6);
         refreshPanel();
       }
-      if ((down & HidNpadButton_X) && pluginMode) {
+      if ((down & HidNpadButton_X) && (pluginMode || pluginPaused)) {
         if (panel.stopAsk > 0 && now - panel.stopAsk < 4) { panel.stopAsk = 0; pendingStop = 1; say("Stopping the background plugin\xE2\x80\xA6", false, 30); }
         else { panel.stopAsk = now; panel.removeAsk = 0; }
       }
-      if ((down & HidNpadButton_Y) && (panel.installed || pluginMode)) {
+      if ((down & HidNpadButton_Y) && (panel.installed || pluginMode || pluginPaused)) {
         if (panel.removeAsk > 0 && now - panel.removeAsk < 4) { panel.removeAsk = 0; pendingStop = 2; say("Uninstalling the background plugin\xE2\x80\xA6", false, 30); }
         else { panel.removeAsk = now; panel.stopAsk = 0; }
       }
       if (panel.stopAsk > 0 && now - panel.stopAsk >= 4) panel.stopAsk = 0;
       if (panel.removeAsk > 0 && now - panel.removeAsk >= 4) panel.removeAsk = 0;
       down = 0;
+    }
+    if (pluginMode && pauseAnswer == 0 && nowSec() - lastPauseAsk > 3) {  // its transfers may have finished
+      lastPauseAsk = nowSec();
+      bool idle;
+      { std::lock_guard<std::mutex> lk(view.mu); idle = view.ok && view.active.empty(); }
+      if (idle && takeOver()) say("This app serves while it's open: the NAND and the game card can be browsed", false, 6);
     }
     if (pluginMode) {  // the plugin went away (stopped elsewhere, or failed): serve from here
       int refused;
@@ -713,7 +762,7 @@ int main(int, char**) {
       active = transfersActive(8.0); totUp = g_bytesUp; totDown = g_bytesDown; conns = g_connections; logs = recentLog(12);
     }
     if ((int)viaPlugin != lastMode) { lastMode = viaPlugin; lastUp = totUp; lastDown = totDown; lastSample = t; }
-    panel.running = viaPlugin; panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
+    panel.running = viaPlugin; panel.paused = pluginPaused; panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
     if (t - lastSample >= 0.5) {
       if (!viaPlugin) for (auto& x : active) {  // the plugin's rows come with their speed
         int64_t b = x->bytes;
@@ -763,6 +812,9 @@ int main(int, char**) {
       gfx::rect(px + pb, 22 + pb, pw - 2 * pb, 38 - 2 * pb, BG, 19 - pb);
       gfx::rect(px + 18, 22 + 19 - 4, 8, 8, pc, 4);
       gfx::textMid(pill, px + 18 + 8 + 10, 22 + 19, 18, pc, gfx::BOLD);
+    } else if (pluginPaused) {
+      const char* note = "Background plugin waiting: it serves again when this app closes";
+      gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     } else if (panel.installed) {
       const char* note = panel.stoppedHere ? "Background plugin stopped until the console restarts" : "Background plugin installed: it starts when the console restarts";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);

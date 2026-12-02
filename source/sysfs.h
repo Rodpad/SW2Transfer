@@ -19,7 +19,6 @@
 // <dir>/nand and <dir>/gamecard in their place, read-only.
 #pragma once
 #include "vfs.h"
-#include <stdint.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,18 +26,15 @@
 namespace sysfs {
 
 bool owns(const std::string& path);                    // path is one of the views or inside one
-struct Source { std::string path, name; };            // e.g. "/:firmware", "Firmware"
+struct Source { std::string path, name; bool needsApp; };  // e.g. "/:firmware", "Firmware"; needsApp: only the app can open it
 std::vector<Source> sources();                         // empty where there are none (host without SW2_SYSFS_TEST)
 // Background plugin: keeps a copy of the FS root kaiHEN's bootstrap handed
 // over, before libnx makes it the shared session (call before fsInitialize).
 void captureRoot();
-// The background plugin has no HEN session of its own (kaiHEN gives one only
-// to programs hbloader starts). The app, which has one, hands copies of HEN's
-// fs session and loader root to the plugin through the plugin's IPC service
-// (published through HEN); the plugin keeps them until the console restarts.
-// handoverToPlugin: in the app; adoptHen: in the plugin (takes the handles).
-bool handoverToPlugin(std::string& said);
-void adoptHen(uint32_t fsSession, uint32_t loaderRoot);  // Handles; INVALID_HANDLE (0) for none
+// In the background plugin, the NAND and the game card can't be opened (kaiHEN
+// gives HEN's sessions only to programs hbloader starts, like the app): their
+// errors contain this, and the web page asks for the app to be opened.
+extern const char* const NEEDS_APP;
 vfs::Kind stat(const std::string& path, int64_t* size);
 int64_t modifiedTime(const std::string& path);         // POSIX seconds, 0 if unknown
 bool list(const std::string& path, std::vector<vfs::Entry>& out, std::string& err);
