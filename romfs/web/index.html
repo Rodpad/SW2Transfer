@@ -163,7 +163,7 @@ h2 { font-size: 14px; margin: 0; }
       <input type="file" id="fileIn" multiple hidden>
       <input type="file" id="dirIn" webkitdirectory multiple hidden>
     </div>
-    <div class="bar notice" id="appNote" hidden>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</div>
+    <div class="bar notice" id="appNote" hidden></div>
     <div class="bar selbar">
       <input type="checkbox" id="selAll" title="Select everything in this folder">
       <span class="meta" id="selCount">Tick items to download, copy, move or delete several at once</span>
@@ -277,10 +277,12 @@ function fillSources() {
   sel.value = srcOf(cwd).path; sel.hidden = sources.length < 2;
   appNote();
 }
-// A line under the toolbar while the background plugin is in use, unless the
-// folder itself already says it.
+// A line under the toolbar in the NAND or the game card while the background
+// plugin is in use.
 function appNote() {
-  $("appNote").hidden = !(servedBy === "plugin" && sources.some((so) => so.needsApp) && !waitingForApp);
+  const so = srcOf(cwd), on = servedBy === "plugin" && !!so.needsApp;
+  $("appNote").hidden = !on;
+  if (on) $("appNote").textContent = `${so.name.replace(/ \(.*\)$/, "")} access requires the SW2Transfer app to be open on your Switch 2.`;
 }
 try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
 $("conns").onchange = () => { try { localStorage.setItem("sw2t.conns", $("conns").value); } catch (e) {} };
@@ -398,12 +400,11 @@ async function refresh() {
     const tr = document.createElement("tr"), td = document.createElement("td");
     td.className = "empty"; td.colSpan = 6;
     if (err.needsApp) {
-      const what = srcOf(cwd).name.replace(/ \(.*\)$/, "");  // "NAND", "Game card"
-      const needs = `${what} access requires the SW2Transfer app to be open on your Switch 2.`;
+      // The line under the toolbar says what needs the app.
       const [title, text, note] = sawApp
-        ? ["The SW2Transfer app was closed on your Switch 2", needs + " Open it again from the Homebrew Menu and this folder will come back by itself.",
+        ? ["The SW2Transfer app was closed on your Switch 2", "Open it again from the Homebrew Menu and this folder will come back by itself.",
            "The SW2Transfer background plugin has taken over again, so SD card and firmware transfers still work."]
-        : [needs.slice(0, -1), "On your Switch 2, open SW2Transfer from the Homebrew Menu. This folder will open by itself once it starts.",
+        : ["On your Switch 2, open SW2Transfer from the Homebrew Menu", "This folder will open by itself once it starts.",
            "Currently the SW2Transfer background plugin is handling your transfers. It can access the SD card and firmware, but not the NAND or the game card."];
       td.innerHTML = `<b></b><br><span></span><br><i></i>`;
       td.children[0].textContent = title;
