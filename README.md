@@ -155,6 +155,7 @@ Command line (Python 3; download it from `http://<switch-ip>:6967/sw2xfer.py`):
 ```sh
 python3 sw2xfer.py --host <switch-ip> upload /SourceFileOrFolder /DestinationPath
 python3 sw2xfer.py --host <switch-ip> download /SourceFileOrFolder /DestinationPath
+python3 sw2xfer.py --host <switch-ip> download --zip /:nand/save ~/Desktop   # as one zip instead (folders kept)
 python3 sw2xfer.py --host <switch-ip> upload game.iso MyFolder /roms/ps2   # several sources, last path = destination
 python3 sw2xfer.py --host <switch-ip> upload MyFolder /roms --overwrite-existing   # or --skip-existing
 python3 sw2xfer.py --host <switch-ip> cancel
@@ -199,6 +200,10 @@ Besides the SD card, the web page's source menu has three read-only sources
 | Game card | `/:gamecard` | The inserted game card's partitions (`update`, `normal`, `secure`, `logo`) |
 
 You can browse, download and copy from them, by web page, command line or FTP.
+They are read one request at a time, on one connection, which is safest for
+the console. Files the console won't open (most system saves are in use) are
+left out: a zip lists them in `NOT INCLUDED.txt`, and the command line lists
+them at the end.
 Nothing in them can be uploaded, renamed, moved or deleted. What opens depends
 on what the console allows, and `/:firmware/probe.txt` lists every attempt.
 
