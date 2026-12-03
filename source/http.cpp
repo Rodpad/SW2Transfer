@@ -514,11 +514,6 @@ struct HttpConn : Conn {
       });
       return;
     }
-    if (method == "GET" && reqPath == "/api/rawtest") {  // run only when asked; see sysfs::rawTest
-      drainBody();
-      async([](bool ka) { return jsonResponse(200, "{\"ok\":true,\"report\":" + jsonStr(sysfs::rawTest()) + "}", ka); });
-      return;
-    }
     if (method == "GET" && reqPath == "/api/zip") {
       std::string dir = vfs::resolve("/", q("dir"));
       std::vector<std::string> names;
