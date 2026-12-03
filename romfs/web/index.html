@@ -393,7 +393,7 @@ async function refresh() {
         ? ["The SW2Transfer app was closed on your Switch 2", needs + " Open it again from the Homebrew Menu and this folder will come back by itself.",
            "The SW2Transfer background plugin has taken over again, so SD card and firmware transfers still work."]
         : [needs.slice(0, -1), "On your Switch 2, open SW2Transfer from the Homebrew Menu. This folder will open by itself once it starts.",
-           "Right now the SW2Transfer background plugin is handling your transfers. It can access the SD card and firmware, but not the NAND or the game card."];
+           "Currently the SW2Transfer background plugin is handling your transfers. It can access the SD card and firmware, but not the NAND or the game card."];
       td.innerHTML = `<b></b><br><span></span><br><i></i>`;
       td.children[0].textContent = title;
       td.children[2].textContent = text;
