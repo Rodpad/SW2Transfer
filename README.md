@@ -202,9 +202,10 @@ Besides the SD card, the web page's source menu has three read-only sources
 You can browse, download and copy from them, by web page, command line or FTP.
 Nothing in them can be uploaded, renamed, moved or deleted. What opens depends
 on what the console allows, and `/:firmware/probe.txt` lists every attempt.
-ExeFS opens through kaiHEN's loader root in the app. The background plugin has
-no HEN session; it tries the FS root kaiHEN's bootstrap gave it, and its own
-`fsp-ldr` session, instead.
+
+NAND and game card access requires the SW2Transfer app to be open on your
+Switch 2. While the background plugin is handling transfers, the SD card and
+the firmware work, and the web page says when to open the app.
 The files are personal to your console (certificates included): don't share them.
 
 The system title part follows [NS2-FWFTP](https://github.com/onijuiku-rgb/NS2-FWFTP)
