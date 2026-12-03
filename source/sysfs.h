@@ -47,4 +47,10 @@ struct Reader {
 };
 std::unique_ptr<Reader> open(const std::string& path, std::string& err);
 
+// Test, run only when asked (GET /api/rawtest, app only): can the NAND SYSTEM
+// partition be read as raw storage (which would reach files the console has
+// open)? Opens it read-only, reads its first 512 bytes once, closes it. Never
+// writes. A short report of what happened.
+std::string rawTest();
+
 }  // namespace sysfs

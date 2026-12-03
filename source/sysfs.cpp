@@ -436,6 +436,52 @@ static FsRef nand(std::string& err) {
   return nandFs;
 }
 
+// ---------------------------------------------------------------- raw test
+// Read-only by construction: the only storage calls here are OpenBisStorage,
+// Read and Close. Nothing in this file writes to a storage.
+std::string rawTest() {
+  std::lock_guard<std::recursive_mutex> lk(mu);
+  std::string out;
+  char line[256];
+#ifdef SW2_PLUGIN
+  return "only in the app";
+#endif
+  for (int route = 0; route < ROUTES; route++) {
+    Service srv;
+    Result rc = routeSession(route, &srv);
+    if (R_FAILED(rc)) {
+      snprintf(line, sizeof line, "%ssession: error %s\n", ROUTE_NAMES[route], rcStr(rc).c_str());
+      out += line; continue;
+    }
+    FsStorage st;
+    const u32 part = FsBisPartitionId_System;
+    rc = serviceDispatchIn(&srv, 12, part, .out_num_objects = 1, .out_objects = &st.s);  // OpenBisStorage
+    serviceClose(&srv);
+    snprintf(line, sizeof line, "%sOpenBisStorage(System): %s\n", ROUTE_NAMES[route], R_SUCCEEDED(rc) ? "OK" : ("error " + rcStr(rc)).c_str());
+    out += line;
+    if (R_FAILED(rc)) continue;
+    s64 size = -1;
+    fsStorageGetSize(&st, &size);
+    unsigned char b[512] = {};
+    rc = fsStorageRead(&st, 0, b, sizeof b);
+    fsStorageClose(&st);
+    snprintf(line, sizeof line, "  size %lld, read 512 bytes at 0: %s\n", (long long)size, R_SUCCEEDED(rc) ? "OK" : ("error " + rcStr(rc)).c_str());
+    out += line;
+    if (R_FAILED(rc)) continue;
+    bool sig = b[510] == 0x55 && b[511] == 0xAA;
+    bool fat32 = memcmp(b + 0x52, "FAT32   ", 8) == 0;
+    snprintf(line, sizeof line, "  boot signature 55 AA: %s; \"FAT32\" type label: %s -> %s\n", sig ? "yes" : "no", fat32 ? "yes" : "no",
+             sig && fat32 ? "READABLE (not encrypted)" : "looks encrypted or not FAT32");
+    out += line;
+    out += "  first 96 bytes:";
+    for (int i = 0; i < 96; i++) { snprintf(line, sizeof line, "%s%02x", i % 16 ? " " : "\n   ", b[i]); out += line; }
+    out += "\n";
+    break;  // one route that opened it is enough
+  }
+  logf("raw test: %s", out.c_str());
+  return out;
+}
+
 // ---------------------------------------------------------------- game card
 // On Switch 2 IDeviceOperator has no game card commands (switchbrew tags
 // 200-226 [S1]); asking IsGameCardInserted gets the session closed. The
@@ -1176,6 +1222,10 @@ std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
   r->size = st.st_size;
   return r;
 }
+#endif
+
+#ifndef __SWITCH__
+std::string rawTest() { return "only on the Switch"; }
 #endif
 
 }  // namespace sysfs
