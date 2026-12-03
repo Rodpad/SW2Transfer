@@ -32,7 +32,10 @@ static double nowSec() {
 struct File {
   std::string path;
   bool writable = false;
-  std::unique_ptr<sysfs::Reader> ro;  // a file in a read-only view (sysfs.h)
+  // A file in a read-only view (sysfs.h): nothing is held open. Each read
+  // opens it, reads and closes it again (sysfs::readAt).
+  bool sys = false;
+  int64_t sysSize = 0;
 #ifdef __SWITCH__
   FsFile fh{};
   bool open = false;
@@ -264,9 +267,9 @@ bool rename(const std::string& from, const std::string& to, std::string& err) {
   if (sysfs::owns(from) || sysfs::owns(to)) { err = RO_ERR; return false; }
   return nRename(from, to, err);
 }
-int64_t read(File* f, int64_t off, void* buf, size_t len) { return f->ro ? f->ro->read(off, buf, len) : nRead(f, off, buf, len); }
-bool write(File* f, int64_t off, const void* buf, size_t len) { return !f->ro && nWrite(f, off, buf, len); }
-int64_t size(File* f) { return f->ro ? f->ro->size : nSize(f); }
+int64_t read(File* f, int64_t off, void* buf, size_t len) { return f->sys ? sysfs::readAt(f->path, off, buf, len) : nRead(f, off, buf, len); }
+bool write(File* f, int64_t off, const void* buf, size_t len) { return !f->sys && nWrite(f, off, buf, len); }
+int64_t size(File* f) { return f->sys ? f->sysSize : nSize(f); }
 std::string resolve(const std::string& cwd, const std::string& arg) {
   std::string full = (!arg.empty() && arg[0] == '/') ? arg : cwd + "/" + arg;
   std::vector<std::string> parts;
@@ -356,11 +359,14 @@ FileRef openRead(const std::string& path, std::string& err) {
   auto f = std::make_shared<File>();
   f->path = path;
   if (sysfs::owns(path)) {
-    // Opening one can take a while (the first file of a system title tries
-    // several ways in): not with the handle cache locked.
+    // Firmware, NAND, game card: opened once to see it can be (and its size),
+    // then closed; reads open it again one at a time. Not kept, not shared.
     lk.unlock();
-    if (!(f->ro = sysfs::open(path, err))) return nullptr;
-    lk.lock();
+    auto r = sysfs::open(path, err);
+    if (!r) return nullptr;
+    f->sys = true;
+    f->sysSize = r->size;
+    return f;
   } else if (!pOpen(*f, false, false, -1, err)) return nullptr;
   readers.insert({path, {f, nowSec()}});
   return f;

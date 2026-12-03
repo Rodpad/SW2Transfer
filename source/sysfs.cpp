@@ -813,7 +813,7 @@ static Result openTitle(const Title& t, int sub, Mount& out, bool quiet) {
 #ifdef SW2_PLUGIN
 static const size_t MAX_MOUNTS = 3;
 #else
-static const size_t MAX_MOUNTS = 8;
+static const size_t MAX_MOUNTS = 1;  // one title's filesystem at a time
 #endif
 struct MountSlot { MountRef m; uint64_t used; };
 static std::map<std::pair<u64, int>, MountSlot> mounts;
@@ -1111,9 +1111,25 @@ bool list(const std::string& path, std::vector<vfs::Entry>& out, std::string& er
   err = "no such folder";
   return false;
 }
+// A short pause before opening a different file than last time, so a run of
+// files (a folder, a zip) doesn't open them in a quick burst: the console
+// locked up during such bursts. Pieces of the same file don't wait.
+static std::string lastOpened;
+static uint64_t lastOpenedTick = 0;
+static const uint64_t FILE_GAP_NS = 100000000;  // 0.1 s
+static void paceOpen(const std::string& path) {
+  if (path != lastOpened && lastOpenedTick) {
+    uint64_t gone = armTicksToNs(armGetSystemTick() - lastOpenedTick);
+    if (gone < FILE_GAP_NS) svcSleepThread((s64)(FILE_GAP_NS - gone));
+  }
+  lastOpened = path;
+  lastOpenedTick = armGetSystemTick();
+}
+
 std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
   if (blocked(path, err)) return nullptr;
   std::lock_guard<std::recursive_mutex> lk(mu);
+  paceOpen(path);
   std::string rest;
   int a = area(path, &rest);
   if (a == FIRMWARE) return fwOpen(rest, err);
@@ -1188,5 +1204,14 @@ std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
   return r;
 }
 #endif
+
+int64_t readAt(const std::string& path, int64_t off, void* buf, size_t len) {
+#ifdef __SWITCH__
+  std::lock_guard<std::recursive_mutex> lk(mu);  // open, read, close: nothing else in between
+#endif
+  std::string err;
+  auto r = open(path, err);
+  return r ? r->read(off, buf, len) : -1;
+}
 
 }  // namespace sysfs

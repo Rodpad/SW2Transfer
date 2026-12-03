@@ -46,6 +46,9 @@ struct Reader {
   int64_t size = 0;
 };
 std::unique_ptr<Reader> open(const std::string& path, std::string& err);
+// Opens path, reads [off, off+len) and closes it again, all with nothing else
+// in the views running: never more than one of their files open at a time.
+int64_t readAt(const std::string& path, int64_t off, void* buf, size_t len);
 
 // Files never read (decided from the path, no system call): the NAND's
 // Contents (the installed system content). Reading one there locked up the
