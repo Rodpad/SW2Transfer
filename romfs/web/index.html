@@ -139,7 +139,7 @@ h2 { font-size: 14px; margin: 0; }
 </head>
 <body>
 <header>
-  <h1><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span><span class="bg" id="bgBadge" hidden title="Served by the SW2Transfer background plugin on your Switch 2. It starts with the console and runs even during games, while the SW2Transfer app is closed.">Background</span></h1>
+  <h1><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span><span class="bg" id="bgBadge" hidden title="The SW2Transfer background plugin is handling your transfers on your Switch 2. It starts with the console and keeps going during games, while the SW2Transfer app is closed.">Background</span></h1>
   <span class="meta" id="free"></span>
   <span class="spacer"></span>
   <label class="opt">Connections
@@ -237,10 +237,10 @@ h2 { font-size: 14px; margin: 0; }
   <p>You can view, download and copy from them, but nothing in them can be changed. They hold files personal to your console, so don't share them.</p>
   <p><b>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</b> Firmware works either way.</p>
   <h3>The SW2Transfer app and the background plugin</h3>
-  <p>Two parts of SW2Transfer can serve this page, at the same address and with the same password:</p>
+  <p>This page works with either part of SW2Transfer on your Switch 2, at the same address and with the same password:</p>
   <ul>
-    <li><b>The SW2Transfer app</b>, opened from the Homebrew Menu on your Switch 2. While it is open it serves everything, including NAND and game card access.</li>
-    <li><b>The background plugin</b> (optional: install it from the app by pressing A). It starts with the console and serves while the app is closed, even during games, but without NAND or game card access. The <b>Background</b> badge next to the title shows when it is the one serving.</li>
+    <li><b>The SW2Transfer app</b>, opened from the Homebrew Menu on your Switch 2. While it is open, everything is available, including NAND and game card access.</li>
+    <li><b>The background plugin</b> (optional: install it from the app by pressing A). It starts with the console and keeps file transfers available while the app is closed, even during games, but without NAND or game card access. The <b>Background</b> badge next to the title shows when the plugin is the one in use.</li>
   </ul>
   <p>When you open the app, the plugin pauses and the app takes over; when you close the app, the plugin resumes. This page follows along by itself. If the plugin is in the middle of a transfer, the app waits for it to finish before taking over.</p>
   <h3>Speed settings</h3>
@@ -393,7 +393,7 @@ async function refresh() {
         ? ["The SW2Transfer app was closed on your Switch 2", needs + " Open it again from the Homebrew Menu and this folder will come back by itself.",
            "The SW2Transfer background plugin has taken over again, so SD card and firmware transfers still work."]
         : [needs.slice(0, -1), "On your Switch 2, open SW2Transfer from the Homebrew Menu. This folder will open by itself once it starts.",
-           "Right now the SW2Transfer background plugin is serving this page. It handles the SD card and firmware, but it can't access the NAND or the game card."];
+           "Right now the SW2Transfer background plugin is handling your transfers. It can access the SD card and firmware, but not the NAND or the game card."];
       td.innerHTML = `<b></b><br><span></span><br><i></i>`;
       td.children[0].textContent = title;
       td.children[2].textContent = text;

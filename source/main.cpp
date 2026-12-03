@@ -369,7 +369,7 @@ static void drawHelp(const std::string& host, int port) {
     {1, B + "Cancel all (web page), X twice (here) or the cancel command stops every transfer and copy; unfinished ones are deleted."},
     {1, B + "Password: press \xE2\x80\x93 to set, change or remove it. Browsers, FTP and the command line then ask for it."},
     {1, B + "FTP: any FTP client (FileZilla, Cyberduck, WinSCP...), server " + host + ", port 6700, passive mode. Slower: one connection per file."},
-    {1, B + "Background plugin (A): serves from startup, also during games, while this app is closed. While this app is open, it's paused."},
+    {1, B + "Background plugin (A): keeps transfers available from startup, also during games, while this app is closed. Paused while this app is open."},
     {3, ""},
     {0, "Command line (Mac, Windows, Linux with Python 3)"},
     {1, "Get sw2xfer.py from  " + url + "/sw2xfer.py  (or Help on the web page). Start every command with:"},
@@ -421,8 +421,8 @@ static void drawPluginPanel(const PluginPanel& st) {
   y += 60;
   const char* about[] = {
     "The plugin runs SW2Transfer in the background from the moment the console starts, also while a game",
-    "is running, so this app does not need to be open. It serves at the same address, with the same password.",
-    "While this app is open, the plugin is paused and this app serves instead, which gives NAND and game card access. It resumes once this app closes.",
+    "is running, so this app does not need to be open. It uses the same address and the same password.",
+    "While this app is open, the plugin is paused and this app takes over, which gives NAND and game card access. It resumes once this app closes.",
     "It is a kaiHEN plugin (/kaihen/plugins/sw2transfer.nso), and uses somewhat less memory than this app.",
   };
   for (auto l : about) { gfx::text(l, X, y, 20, MUTED); y += 32; }
@@ -705,7 +705,7 @@ int main(int, char**) {
         pluginMode = false;
         logf("the background plugin stopped answering");
         startServer();
-        say(serving ? "The background plugin stopped: this app serves transfers now" : "The background plugin stopped", !serving, 6);
+        say(serving ? "The background plugin stopped: this app handles transfers now" : "The background plugin stopped", !serving, 6);
       }
     }
     if ((down & HidNpadButton_Minus) && !showHelp) {
@@ -800,7 +800,7 @@ int main(int, char**) {
     gfx::text(std::string("v") + APP_VERSION, tx + tw + gfx::textWidth("Transfer", 30, gfx::BOLD) + 12, 34, 16, MUTED);
     // Only problems are shown here; the addresses below carry the current IP
     // (re-read every 3 s, so they follow a change of network).
-    std::string status = ip.empty() ? "No network connection" : !viaPlugin && !serving ? "Not serving: " + err : "";
+    std::string status = ip.empty() ? "No network connection" : !viaPlugin && !serving ? "Transfers unavailable: " + err : "";
     if (!status.empty()) gfx::text(status, W - M - gfx::textWidth(status, 20, gfx::BOLD), 30, 20, ACCENT, gfx::BOLD);
     else if (viaPlugin) {  // make it plain that the background plugin is doing the work
       const char* pill = plAnswering ? "Background plugin running" : "Background plugin not answering";
