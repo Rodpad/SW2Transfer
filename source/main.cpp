@@ -696,7 +696,7 @@ int main(int, char**) {
       lastPauseAsk = nowSec();
       bool idle;
       { std::lock_guard<std::mutex> lk(view.mu); idle = view.ok && view.active.empty(); }
-      if (idle && takeOver()) say("The background plugin is paused: this app is serving now, with NAND and game card access", false, 6);
+      if (idle && takeOver()) say("SW2Transfer app has taken over from the background plugin: NAND and game card access is now available", false, 6);
     }
     if (pluginMode) {  // the plugin went away (stopped elsewhere, or failed): serve from here
       int refused;
