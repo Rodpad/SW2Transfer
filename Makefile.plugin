@@ -28,6 +28,9 @@ ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
 CXXFLAGS := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) -std=gnu++17 \
             -D__SWITCH__ -DNDEBUG -DSW2_PLUGIN -DAPP_VERSION=\"$(APP_VERSION)\" $(SIZES) \
             -Isource -I$(LIBNX)/include -I$(PORTLIBS_SWITCH2)/include
+ifeq ($(SYSTEM_SOURCES),1)
+CXXFLAGS += -DSW2_SYSTEM_SOURCES
+endif
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(BUILD)/$(TARGET).map
 # libounce without mimalloc (see <kaihen/plugin.h>).
 LIBS     := -lkaihen_plugin -lounce_core

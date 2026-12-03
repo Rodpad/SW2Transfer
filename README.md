@@ -155,7 +155,7 @@ Command line (Python 3; download it from `http://<switch-ip>:6967/sw2xfer.py`):
 ```sh
 python3 sw2xfer.py --host <switch-ip> upload /SourceFileOrFolder /DestinationPath
 python3 sw2xfer.py --host <switch-ip> download /SourceFileOrFolder /DestinationPath
-python3 sw2xfer.py --host <switch-ip> download --zip /:nand/save ~/Desktop   # as one zip instead (folders kept)
+python3 sw2xfer.py --host <switch-ip> download --zip /switch /roms ~/Desktop   # as one zip instead (folders kept)
 python3 sw2xfer.py --host <switch-ip> upload game.iso MyFolder /roms/ps2   # several sources, last path = destination
 python3 sw2xfer.py --host <switch-ip> upload MyFolder /roms --overwrite-existing   # or --skip-existing
 python3 sw2xfer.py --host <switch-ip> cancel
@@ -188,36 +188,6 @@ python3 sw2xfer.py --host <switch-ip> rm -r /path/old
 python3 sw2xfer.py --host <switch-ip> mv /path/a /path/b
 ```
 
-## Firmware, NAND and game card (read only)
-
-Besides the SD card, the web page's source menu has three read-only sources
-(not folders on the SD card):
-
-| Source | Path (command line, FTP) | What it holds |
-|---|---|---|
-| Firmware | `/:firmware` | The installed system titles: `<title id>/exefs` (a system program's code), `<title id>/romfs`, `raw/<title id>_<content id>.nca` (the NCAs as stored, encrypted), `index.txt` (every title) and `probe.txt` (how each was opened) |
-| NAND (system) | `/:nand` | The NAND SYSTEM partition as stored (`Contents`, `save`, ...) |
-| Game card | `/:gamecard` | The inserted game card's partitions (`update`, `normal`, `secure`, `logo`) |
-
-You can browse, download and copy from them, by web page, command line or FTP.
-They are read one request at a time, on one connection, which is safest for
-the console. Some files can't be read or transferred: files in use by the
-console (most system saves) can't currently be read, and the installed system
-files in the NAND's `Contents` folder are never read, because reading them
-locked up the whole console. Before a download, copy or view, the web page and
-the command line say which files these are and ask whether to continue
-without them. A zip also lists them in `NOT INCLUDED.txt`.
-Nothing in them can be uploaded, renamed, moved or deleted. What opens depends
-on what the console allows, and `/:firmware/probe.txt` lists every attempt.
-
-NAND and game card access requires the SW2Transfer app to be open on your
-Switch 2. While the background plugin is handling transfers, the SD card and
-the firmware work, and the web page says when to open the app.
-The files are personal to your console (certificates included): don't share them.
-
-The system title part follows [NS2-FWFTP](https://github.com/onijuiku-rgb/NS2-FWFTP)
-(MIT licence, Copyright (c) 2026 Onijuiku_).
-
 ## HTTP API
 
 | Request | Effect |
@@ -229,13 +199,15 @@ The system title part follows [NS2-FWFTP](https://github.com/onijuiku-rgb/NS2-FW
 | `PUT /ul/<path>?offset=N` | write the body at offset N (no truncation); without `offset`, create or replace the file with the body |
 | `POST /api/mkdir?path=`, `/api/delete?path=[&recursive=1]`, `/api/rename?from=&to=` | rename/move never replaces |
 | `POST /api/copy?from=&to=` | background copy of a file or folder; progress at `GET /api/jobs` |
+| `GET /api/zip?dir=/x&names=a%0Ab` | prepares a zip of `dir/a` and `dir/b` (folders with everything in them); returns a token and the size |
+| `GET /zip/<token>/<name>.zip` | that zip, built by the Switch as it is sent (stored, Zip64 past 4 GB, one connection, no ranges) |
 | `POST /api/login` (header `X-SW2-Password`, URL-encoded) | returns a 12-hour token and sets the `sw2t` cookie |
 | `POST /api/logout` | clears the cookie |
 | `POST /api/cancel` | cancel all transfers and copies |
 | `GET /api/screen` | PNG of the Switch screen (from memory, nothing saved; app only) |
 | `GET /api/status` | totals, transfers and recent log lines, tab-separated (what the app's screen shows) |
 | `GET /api/speed?bytes=N`, `PUT /api/speed` | network speed test from and to memory (no SD card access) |
-| `POST /api/reload`, `POST /api/stop` | from the console itself only: re-read the password; stop the plugin until restart |
+| `POST /api/reload`, `POST /api/stop`, `POST /api/pause` | from the console itself only: re-read the password; stop the plugin until restart; pause the plugin while the app is open |
 | `GET /sw2xfer.py`, `/favicon.png` | the client script, the app icon |
 
 With a password set, every request except the page, its icon, the client

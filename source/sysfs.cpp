@@ -56,9 +56,15 @@ static const char* const ROOTS[] = {":firmware", ":nand", ":gamecard"};
 static const char* const ROOT_NAMES[] = {"Firmware", "NAND (system)", "Game card"};
 enum { FIRMWARE, NAND, CARD, AREAS };
 
+// Off in normal builds: reading the firmware and the NAND locked up the whole
+// console (2026-12-03). Build with SYSTEM_SOURCES=1 to turn them on.
 static bool enabled() {
 #ifdef __SWITCH__
+#ifdef SW2_SYSTEM_SOURCES
   return true;
+#else
+  return false;
+#endif
 #else
   return getenv("SW2_SYSFS_TEST") != nullptr;
 #endif
@@ -385,6 +391,7 @@ static Service rootCopy;  // never sent requests itself: each request gets a cop
 static bool haveRootCopy = false;
 static Result rootCopyRc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
 void captureRoot() {
+  if (!enabled()) return;
   // The bootstrap's FS root is our fsp-srv override until fsInitialize makes it
   // the shared domain session; a copy taken now stays a plain session.
   Handle h = smGetServiceOverride(smEncodeName("fsp-srv"));

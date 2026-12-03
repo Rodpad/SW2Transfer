@@ -364,8 +364,7 @@ static void drawHelp(const std::string& host, int port) {
     {0, "Web browser (no install)"},
     {1, B + "On a computer or phone on the same network, open  " + url + "  (the fastest way, with the command line below)"},
     {1, B + "Click a folder to open it; uploads go into the folder you are in. Upload files, Upload folder, or drag them onto the page."},
-    {1, B + "Click a file to tick it. Download saves it; several ticked files save one by one, and folders come as one zip."},
-    {1, B + "The menu by the folder path also opens Firmware, NAND (system) and Game card (read-only). NAND and game card need this app open."},
+    {1, B + "Click a file to tick it. Download saves one file as itself; anything more comes as one zip. View shows a file without downloading it."},
     {1, B + "Cancel all (web page), X twice (here) or the cancel command stops every transfer and copy; unfinished ones are deleted."},
     {1, B + "Password: press \xE2\x80\x93 to set, change or remove it. Browsers, FTP and the command line then ask for it."},
     {1, B + "FTP: any FTP client (FileZilla, Cyberduck, WinSCP...), server " + host + ", port 6700, passive mode. Slower: one connection per file."},
@@ -423,7 +422,7 @@ static void drawPluginPanel(const PluginPanel& st) {
   const char* about[] = {
     "The background plugin keeps your transfers available from the moment the console starts, even during games, "
     "without this app open. It uses the same address and the same password as this app.",
-    "While this app is open, the plugin is paused and this app takes over, with NAND and game card access. "
+    "While this app is open, the plugin is paused and this app takes over. "
     "The plugin resumes once this app closes.",
   };
   for (auto para : about) {  // word-wrapped to the panel
@@ -712,7 +711,7 @@ int main(int, char**) {
       lastPauseAsk = nowSec();
       bool idle;
       { std::lock_guard<std::mutex> lk(view.mu); idle = view.ok && view.active.empty(); }
-      if (idle && takeOver()) say("SW2Transfer app has taken over from the background plugin: NAND and game card access is now available", false, 6);
+      if (idle && takeOver()) say("SW2Transfer app has taken over from the background plugin", false, 6);
     }
     if (pluginMode) {  // the plugin went away (stopped elsewhere, or failed): serve from here
       int refused;

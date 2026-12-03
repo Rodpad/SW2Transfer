@@ -11,7 +11,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	SW2Transfer
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	2.1.0-beta.1
+APP_VERSION	:=	2.0.3
 
 TARGET		:=	sw2transfer
 BUILD		:=	build
@@ -24,6 +24,11 @@ ICON		:=	sw2transfer.jpg
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DNDEBUG -DAPP_VERSION=\"$(APP_VERSION)\" -I$(PORTLIBS)/include/freetype2
+# make SYSTEM_SOURCES=1: the experimental read-only firmware, NAND and game
+# card views (off: they locked up the console, see source/sysfs.cpp).
+ifeq ($(SYSTEM_SOURCES),1)
+CFLAGS	+=	-DSW2_SYSTEM_SOURCES
+endif
 CXXFLAGS	:= $(CFLAGS) -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

@@ -236,21 +236,11 @@ h2 { font-size: 14px; margin: 0; }
     <li>Copies run on the Switch and show their progress under Transfers. A copy into the same folder is named &ldquo;name copy&rdquo;. Moves are instant and never replace an existing item.</li>
     <li><b>Download selected</b> saves one ticked file as itself. Anything more comes as one zip, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. The Switch builds the zip as it sends it, so there is no size limit and the download starts straight away; it uses one connection, and if it is interrupted it starts again from the beginning. A file's own <b>Download</b> button always saves just that file.</li>
   </ul>
-  <h3>Firmware, NAND and game card</h3>
-  <p>The menu next to the folder path switches between the SD card and three read-only sources:</p>
-  <ul>
-    <li><b>Firmware</b>: the system software installed on your Switch 2.</li>
-    <li><b>NAND (system)</b>: the console's internal system storage.</li>
-    <li><b>Game card</b>: the game card that is inserted.</li>
-  </ul>
-  <p>You can view, download and copy from them, but nothing in them can be changed. They hold files personal to your console, so don't share them.</p>
-  <p><b>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</b> Firmware works either way.</p>
-  <p>Some files can't be read or transferred. Files in use by the console (most of its system saves) can't currently be read. The installed system files in the NAND's <b>Contents</b> folder are never read, because reading them can lock up the console. Before a download or copy, you're shown which files these are and asked whether to continue without them.</p>
   <h3>The SW2Transfer app and the background plugin</h3>
   <p>This page works with either part of SW2Transfer on your Switch 2, at the same address and with the same password:</p>
   <ul>
-    <li><b>The SW2Transfer app</b>, opened from the Homebrew Menu on your Switch 2. While it is open, everything is available, including NAND and game card access.</li>
-    <li><b>The background plugin</b> (optional: add it from the SW2Transfer app on your Switch 2 by pressing A). It starts with the console and keeps file transfers available while the app is closed, even during games, but without NAND or game card access. The <b>Background</b> badge next to the title shows when the plugin is the one in use.</li>
+    <li><b>The SW2Transfer app</b>, opened from the Homebrew Menu on your Switch 2. While it is open, it handles your transfers.</li>
+    <li><b>The background plugin</b> (optional: add it from the SW2Transfer app on your Switch 2 by pressing A). It starts with the console and keeps file transfers available while the app is closed, even during games. The <b>Background</b> badge next to the title shows when the plugin is the one in use.</li>
   </ul>
   <p>When you open the app, the plugin pauses and the app takes over; when you close the app, the plugin resumes. This page follows along by itself. If the plugin is in the middle of a transfer, the app waits for it to finish before taking over.</p>
   <h3>Speed settings</h3>
