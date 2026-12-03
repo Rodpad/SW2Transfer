@@ -113,7 +113,10 @@ struct MemReader : Reader {
 #ifdef __SWITCH__
 // ============================================================== Switch
 
-static std::recursive_mutex mu;  // all the state below; Reader::read needs none
+// All the state below, and every call into the file system service: one at a
+// time, reads included. Reading the NAND's system saves with several requests
+// at once (a zip of the save folder) locked up the whole console.
+static std::recursive_mutex mu;
 
 static std::string rcStr(Result rc) {
   // The code the system shows (2002-1001). Switch 2 sets other bits above
@@ -268,7 +271,7 @@ static Result henPathBatch(const char* path, u32 type, u32 attr, FsStorage* out)
 struct FsHolder {  // kept alive by everyone using it (readers too)
   FsFileSystem fs;
   explicit FsHolder(const FsFileSystem& f) : fs(f) {}
-  ~FsHolder() { fsFsClose(&fs); }
+  ~FsHolder() { std::lock_guard<std::recursive_mutex> lk(mu); fsFsClose(&fs); }
 };
 using FsRef = std::shared_ptr<FsHolder>;
 struct FsPath { char p[FS_MAX_PATH]; explicit FsPath(const std::string& s) { memset(p, 0, sizeof p); strncpy(p, s.c_str(), sizeof p - 1); } };
@@ -319,8 +322,9 @@ struct FsReader : Reader {
   std::shared_ptr<void> keep;  // the filesystem it came from
   FsFile f;
   bool isOpen = false;
-  ~FsReader() override { if (isOpen) fsFileClose(&f); }
+  ~FsReader() override { if (isOpen) { std::lock_guard<std::recursive_mutex> lk(mu); fsFileClose(&f); } }
   int64_t read(int64_t off, void* buf, size_t len) override {
+    std::lock_guard<std::recursive_mutex> lk(mu);
     u64 got = 0;
     if (R_FAILED(fsFileRead(&f, off, buf, len, FsReadOption_None, &got))) return -1;
     return (int64_t)got;
@@ -724,6 +728,7 @@ struct Mount {
   FsStorage st;
   RomHdr h;
   ~Mount() {
+    std::lock_guard<std::recursive_mutex> lk(mu);
     if (isFs) fsFsClose(&fs);
     if (isRom) fsStorageClose(&st);
   }
@@ -831,7 +836,10 @@ static MountRef mountGet(const Title& t, int sub, std::string& err) {
 
 // ---------------------------------------------------------------- RomFS
 struct RomEnt { u32 parent = 0, sibling = ROM_NONE, child = ROM_NONE, childFile = ROM_NONE, next = ROM_NONE; u64 off = 0, size = 0; std::string name; };
-static bool romRead(Mount* m, u64 off, void* buf, size_t len) { return R_SUCCEEDED(fsStorageRead(&m->st, off, buf, len)); }
+static bool romRead(Mount* m, u64 off, void* buf, size_t len) {
+  std::lock_guard<std::recursive_mutex> lk(mu);
+  return R_SUCCEEDED(fsStorageRead(&m->st, off, buf, len));
+}
 static bool romEntry(Mount* m, bool dir, u32 at, RomEnt& e) {
   u64 tableSize = dir ? m->h.dirSize : m->h.fileSize, tableOff = dir ? m->h.dirOff : m->h.fileOff;
   size_t head = dir ? 0x18 : 0x20;
@@ -917,6 +925,7 @@ struct RawReader : Reader {
     if (off < 0) return -1;
     if (off >= size) return 0;
     size_t n = (size_t)std::min<int64_t>((int64_t)len, size - off), got = 0;
+    std::lock_guard<std::recursive_mutex> lk(mu);
     while (got < n) {
       size_t k = std::min<size_t>(n - got, 0x80000);
       if (R_FAILED(ncmContentStorageReadContentIdFile(&cs, (char*)buf + got, k, &cid, off + got))) return got ? (int64_t)got : -1;

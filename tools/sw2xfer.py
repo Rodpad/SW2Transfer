@@ -9,6 +9,7 @@ across all 8 connections.
   sw2xfer.py upload /SourceFileOrFolder /DestinationPath     to the Switch
   sw2xfer.py download /SourceFileOrFolder /DestinationPath   from the Switch
       (several sources are fine; the last path is the destination; folders copy whole)
+      --zip: everything as one zip instead (folders kept), e.g. download --zip /a /b ~/Desktop
   sw2xfer.py ls /path                              list a folder
   sw2xfer.py mkdir /path/new   |  rm /path [-r]  |  mv /a /b
   sw2xfer.py cancel                                stop every transfer and copy (any device)
@@ -32,6 +33,7 @@ import getpass
 import http.client
 import json
 import os
+import posixpath
 import queue
 import sys
 import threading
@@ -62,6 +64,17 @@ def human(n):
 
 class Cancelled(RuntimeError):
     """The transfer was cancelled (Cancel all on the Switch, the web page or `cancel`)."""
+
+
+class Unreadable(RuntimeError):
+    """The Switch can't read this file (a system file in use): left out, the rest carries on."""
+
+
+def server_error(r, data):
+    try:
+        return json.loads(data or b"{}").get("error") or f"HTTP {r.status}"
+    except ValueError:
+        return f"HTTP {r.status}"
 
 
 def token_path():
@@ -355,6 +368,7 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     policy = [on_exists]
     ask_lock = threading.Lock()
     skipped = []
+    unreadable = []  # (file, why): downloads only
 
     def exists(f):
         if not upload:
@@ -402,6 +416,8 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
                 raise RuntimeError(f"PUT {f.dst}: HTTP {r.status} {body[:200]!r}")
         else:
             r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}")
+            if r.status in (403, 404):
+                raise Unreadable(f"{f.src}: {server_error(r, data)}")
             if r.status != 200 or len(data) != f.size:
                 raise RuntimeError(f"GET {f.src}: HTTP {r.status}, {len(data)} bytes")
             os.makedirs(os.path.dirname(os.path.abspath(f.dst)), exist_ok=True)
@@ -414,6 +430,9 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
             cl.api("POST", "/api/create", path=f.dst, size=f.size, x=f.xid)
             f.fd = os.open(f.src, os.O_RDONLY | BINARY)
         else:
+            r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}", headers={"Range": "bytes=0-0"})  # can it be read?
+            if r.status in (403, 404):
+                raise Unreadable(f"{f.src}: {server_error(r, data)}")
             os.makedirs(os.path.dirname(os.path.abspath(f.dst)), exist_ok=True)
             f.fd = os.open(f.dst, os.O_RDWR | os.O_CREAT | os.O_TRUNC | BINARY, 0o644)
             os.ftruncate(f.fd, f.size)
@@ -496,6 +515,19 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
                         f.left -= min(chunk, f.size - off)
                         if f.left <= 0:
                             finish(f)
+            except Unreadable as e:  # left out; the rest carries on
+                if upload or kind != "start":
+                    with cv:
+                        errors.append(e)
+                        cv.notify_all()
+                    return
+                close(f)
+                unreadable.append((f, str(e)))
+                with prog.lock:
+                    prog.total -= f.size
+                with cv:
+                    active.remove(f)
+                    cv.notify_all()
             except Exception as e:  # noqa: BLE001
                 with cv:
                     errors.append(e)
@@ -524,7 +556,11 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     prog.show(final=True)
     if skipped:
         print(f"skipped {len(skipped)} file{'s' if len(skipped) > 1 else ''} already {'on the Switch' if upload else 'here'}", file=sys.stderr)
-    return total - sum(f.size for f in skipped)
+    if unreadable:
+        print(f"left out {len(unreadable)} file{'s' if len(unreadable) > 1 else ''} the Switch can't read:", file=sys.stderr)
+        for _, why in unreadable:
+            print(f"  {why}", file=sys.stderr)
+    return total - sum(f.size for f in skipped) - sum(f.size for f, _ in unreadable)
 
 
 def remote_list(cl, path):
@@ -581,8 +617,66 @@ def cmd_put(cl, a):
     print(f"uploaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {a.connections} connections")
 
 
+def cmd_get_zip(cl, srcs, dest, on_exists):
+    """Everything in srcs as one zip, made by the Switch as it sends it."""
+    parent = {posixpath.dirname(s.rstrip("/")) or "/" for s in srcs}
+    if len(parent) > 1:
+        sys.exit("download --zip: everything must be in the same folder on the Switch")
+    names = [posixpath.basename(s.rstrip("/")) for s in srcs]
+    if not all(names):
+        sys.exit("download --zip: name the files or folders to zip, not a source's top")
+    zname = (names[0] if len(names) == 1 else "transfer") + ".zip"
+    local = os.path.join(dest, zname) if os.path.isdir(dest) or dest.endswith(("/", os.sep)) else dest
+    if os.path.exists(local) and on_exists != "overwrite":
+        if on_exists == "skip":
+            print(f"skipped {local}: already here", file=sys.stderr)
+            return 0
+        sys.exit(f"{local} already exists here: add --overwrite-existing")
+    j = cl.api("GET", "/api/zip", dir=parent.pop(), names="\n".join(names))
+    size = j["size"]
+    os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
+    c = http.client.HTTPConnection(cl.host, cl.port, timeout=120)
+    h = {"User-Agent": "sw2xfer"}
+    if cl.token:
+        h["Authorization"] = "Bearer " + cl.token
+    prog = Progress(zname, size)
+    done = 0
+    try:
+        c.request("GET", f"/zip/{j['token']}/{urllib.parse.quote(zname)}", headers=h)
+        r = c.getresponse()
+        if r.status != 200:
+            raise RuntimeError(f"zip: HTTP {r.status} {r.read()[:200]!r}")
+        with open(local, "wb") as fh:
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                fh.write(b)
+                done += len(b)
+                prog.add(len(b))
+        if done != size:
+            raise RuntimeError(f"zip: the Switch stopped after {human(done)} of {human(size)}")
+    except BaseException:
+        if os.path.exists(local):
+            os.unlink(local)  # no half zip left behind
+        raise
+    finally:
+        c.close()
+    prog.show(final=True)
+    if j.get("left"):
+        print(f"left out {j['left']} file{'s' if j['left'] > 1 else ''} the Switch can't read: see NOT INCLUDED.txt in the zip", file=sys.stderr)
+    print(f"saved {local}")
+    return size
+
+
 def cmd_get(cl, a):
     *srcs, dest = a.paths if len(a.paths) > 1 else (a.paths + ["."])
+    if a.zip:
+        t0 = time.time()
+        total = cmd_get_zip(cl, srcs, dest, a.on_exists)
+        el = time.time() - t0
+        print(f"downloaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s (one connection)")
+        return
     t0, total = time.time(), 0
     # Same rule as upload: several sources or an existing folder = "into".
     into = len(srcs) > 1 or os.path.isdir(dest) or dest.endswith(("/", os.sep))
@@ -608,9 +702,12 @@ def cmd_get(cl, a):
             get_tree(s, os.path.join(dest, os.path.basename(s.rstrip("/")) or "sd"))
         else:
             jobs.append((s, os.path.join(dest, os.path.basename(s)) if into else dest, e["size"]))
-    total += transfer_batch(cl, jobs, a.connections, a.chunk, upload=False, on_exists=a.on_exists)
+    # Firmware, NAND and game card (/:...): one connection, one request at a
+    # time is safest for the console (the Switch also reads them one at a time).
+    n = 1 if any(s.startswith("/:") for s in srcs) else a.connections
+    total += transfer_batch(cl, jobs, n, a.chunk, upload=False, on_exists=a.on_exists)
     el = time.time() - t0
-    print(f"downloaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {a.connections} connections")
+    print(f"downloaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {n} connection{'s' if n > 1 else ''}")
 
 
 def cmd_ls(cl, a):
@@ -656,6 +753,7 @@ def main():
     p.add_argument("-n", "--connections", type=int, default=8)
     p.add_argument("--chunk", type=parse_size, default=2 << 20)
     p.add_argument("-r", "--recursive", action="store_true")
+    p.add_argument("--zip", action="store_true", help="download: everything as one zip (folders kept)")
     p.add_argument("--overwrite-existing", dest="on_exists", action="store_const", const="overwrite",
                    help="replace files that already exist at the destination (no question)")
     p.add_argument("--skip-existing", dest="on_exists", action="store_const", const="skip",

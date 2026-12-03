@@ -26,6 +26,8 @@ struct Entry {
   int64_t lhOff = 0;     // where its local header starts
   int64_t cdOff = 0;     // where its central directory record starts
   bool dir = false;
+  std::string text;      // made here, not read from a file (the note of what was left out)
+  bool made = false;
 };
 
 // A prepared zip: what is in it and where each part goes. Read-only once built,
@@ -36,6 +38,7 @@ struct Zip {
   int64_t cdStart = 0, cdLen = 0, endStart = 0, total = 0;
   int64_t bytes = 0;     // file data in it
   int files = 0, folders = 0;
+  int left = 0;          // files that can't be read, listed in NOT INCLUDED.txt
 };
 using ZipRef = std::shared_ptr<const Zip>;
 

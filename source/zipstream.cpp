@@ -1,5 +1,6 @@
 // SW2Transfer: a zip of a selection, streamed by the Switch (see zipstream.h).
 #include "zipstream.h"
+#include "sysfs.h"
 #include "net.h"
 #include <string.h>
 #include <time.h>
@@ -188,6 +189,17 @@ static std::string join(const std::string& dir, const std::string& name) { retur
 ZipRef build(const std::string& base, const std::vector<std::string>& names, std::string& err) {
   auto z = std::make_shared<Zip>();
   z->base = base;
+  // A system file the console won't open (most NAND system saves are in use:
+  // 2002-0007) is left out and listed in a note: the zip's length is fixed
+  // before it starts, so it can't fail halfway instead.
+  std::string leftOut;
+  auto skip = [&](const std::string& path, const std::string& rel) {
+    std::string why;
+    if (!sysfs::owns(path) || sysfs::open(path, why)) return false;
+    leftOut += rel + ": " + why + "\r\n";
+    z->left++;
+    return true;
+  };
   std::function<bool(const std::string&, const std::string&, int64_t)> addDir = [&](const std::string& path, const std::string& rel, int64_t mtime) {
     Entry d; d.name = rel + "/"; d.dir = true; d.mtime = mtime;
     z->e.push_back(d); z->folders++;
@@ -199,6 +211,7 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
         return false;
       }
       if (c.dir) { if (!addDir(join(path, c.name), rel + "/" + c.name, c.modified)) return false; continue; }
+      if (skip(join(path, c.name), rel + "/" + c.name)) continue;
       Entry f; f.name = rel + "/" + c.name; f.size = c.size; f.mtime = c.modified;
       z->e.push_back(f); z->files++; z->bytes += c.size;
     }
@@ -211,9 +224,16 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
     vfs::Kind k = vfs::stat(path, &size);
     if (k == vfs::NONE) { err = "not found: " + path; return nullptr; }
     if (k == vfs::DIR_) { if (!addDir(path, name, vfs::modifiedTime(path))) return nullptr; continue; }
+    if (skip(path, name)) continue;
     Entry f; f.name = name; f.size = size; f.mtime = vfs::modifiedTime(path);
     z->e.push_back(f); z->files++; z->bytes += size;
     if (z->e.size() > MAX_ENTRIES) { err = "too many files"; return nullptr; }
+  }
+  if (z->left) {
+    Entry n; n.name = "NOT INCLUDED.txt"; n.made = true; n.mtime = (int64_t)time(nullptr);
+    n.text = "These files are not in this zip because the console wouldn't open them:\r\n\r\n" + leftOut;
+    n.size = (int64_t)n.text.size();
+    z->e.push_back(n); z->files++; z->bytes += n.size;
   }
   int64_t off = 0;
   for (auto& e : z->e) { e.lhOff = off; off += lhLen(e) + dataLen(e) + ddLen(e); }
@@ -248,6 +268,11 @@ bool Stream::fill(int64_t off, char* buf, size_t len, std::vector<uint32_t>& crc
     if (!ok) return;
     int64_t a = std::max(off, s), b = std::min(end, s + l);
     char* dst = buf + (a - off);
+    if (k == DATA && zip->e[i].made) {
+      memcpy(dst, zip->e[i].text.data() + (a - s), (size_t)(b - a));
+      crcs.push_back(crc32(0, dst, (size_t)(b - a)));
+      return;
+    }
     if (k == DATA) {
       const Entry& e = zip->e[i];
       vfs::FileRef f;

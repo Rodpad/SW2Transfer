@@ -132,13 +132,12 @@ everything with examples).
 - Uploads go into the folder you are in: Upload files, Upload folder, or drag
   files and folders onto the page (subfolders are kept).
 - Each file has a Download button that saves just that file; clicking a file
-  ticks it. Download selected saves one ticked file as it is, or several items
-  (folders with everything in them) as one `transfer.zip`. Browser downloads
-  are put together in memory: a single file over 3.5 GB uses one connection
-  instead. A zip is limited to 1.5 GB; past that the page offers to download
-  the files one by one (into Downloads, without their folders), or, if the
-  selection has more than one folder (subfolders included), recommends the
-  command line, which keeps folders and has no limit, or FTP.
+  ticks it. Download selected saves one ticked file as it is; anything more
+  comes as one zip, folders kept (one folder as `<folder>.zip`, several items
+  as `transfer.zip`). The Switch builds the zip as it sends it, so there is no
+  size limit; it uses one connection, and an interrupted zip starts again from
+  the beginning. Browser downloads of a single file are put together in
+  memory: a file over 3.5 GB uses one connection instead.
 - Connections (default 8) and chunk size (default 2 MB) were the fastest
   combination in tests. Up to 4 files upload at once, one connection each
   (files up to one chunk in one request), so folders of many small files are
