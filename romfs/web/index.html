@@ -37,6 +37,8 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16p
 .crumbs a { color: var(--text); text-decoration: none; padding: 2px 6px; border-radius: 6px; }
 .crumbs a:hover { background: var(--hover); }
 .crumbs .sep { color: var(--muted); }
+.bar.notice { font-size: 13px; color: var(--muted); background: color-mix(in srgb, var(--accent) 8%, transparent); padding: 7px 14px; }
+.bar.notice[hidden] { display: none; }
 /* Current folder in the file panel: labelled, larger, current folder in full colour. */
 #crumbs { font-size: 16px; }
 #crumbs a { color: var(--muted); }
@@ -161,6 +163,7 @@ h2 { font-size: 14px; margin: 0; }
       <input type="file" id="fileIn" multiple hidden>
       <input type="file" id="dirIn" webkitdirectory multiple hidden>
     </div>
+    <div class="bar notice" id="appNote" hidden>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</div>
     <div class="bar selbar">
       <input type="checkbox" id="selAll" title="Select everything in this folder">
       <span class="meta" id="selCount">Tick items to download, copy, move or delete several at once</span>
@@ -270,8 +273,14 @@ let waitingForApp = false;  // the listing says to open the app
 let sourcesKey = "";
 function fillSources() {
   const sel = $("source"); sel.innerHTML = "";
-  for (const so of sources) sel.add(new Option(so.name + (so.needsApp && servedBy === "plugin" ? " \u2014 access requires the SW2Transfer app to be open on your Switch 2" : ""), so.path));
+  for (const so of sources) sel.add(new Option(so.name, so.path));
   sel.value = srcOf(cwd).path; sel.hidden = sources.length < 2;
+  appNote();
+}
+// A line under the toolbar while the background plugin is in use, unless the
+// folder itself already says it.
+function appNote() {
+  $("appNote").hidden = !(servedBy === "plugin" && sources.some((so) => so.needsApp) && !waitingForApp);
 }
 try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
 $("conns").onchange = () => { try { localStorage.setItem("sw2t.conns", $("conns").value); } catch (e) {} };
@@ -369,9 +378,11 @@ async function refresh() {
     try { localStorage.setItem("sw2t.cwd", cwd); } catch (e) {}
     listing = j.entries;
     waitingForApp = false;
+    appNote();
     render();
   } catch (err) {
     waitingForApp = !!err.needsApp;
+    appNote();
     header();
     listing = []; shown = [];
     const list = $("list");
