@@ -225,10 +225,24 @@ bool pluginStart(const std::string& nso, std::string& said) {
     // Its path: the package (lr OpenLocationResolver(BuiltInSystem), RedirectProgramPath).
     u8 storage = NcmStorageId_BuiltInSystem;
     if (R_FAILED(rc = serviceDispatchIn(&lr, 0, storage, .out_num_objects = 1, .out_objects = &lrs))) { said = "lr resolver: " + rcStr(rc); break; }
+    // The bootstrap's redirect from boot may still be there (ResolveProgramPath).
+    // Paths go as "auto select" buffers: in the pointer buffer when the
+    // session has one big enough, else mapped (lr refuses the wrong kind).
     char path[FS_MAX_PATH] = {};
-    strncpy(path, PACKAGE_LR, sizeof path - 1);
-    rc = serviceDispatchIn(&lrs, 1, PROGRAM_ID, .buffer_attrs = {SfBufferAttr_HipcPointer | SfBufferAttr_In}, .buffers = {{path, sizeof path}});
-    if (R_FAILED(rc)) { said = "lr redirect: " + rcStr(rc); break; }
+    rc = serviceDispatchIn(&lrs, 0, PROGRAM_ID, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{path, sizeof path}});
+    path[sizeof path - 1] = 0;
+    note("lr (pointer buffer %u): program path %s", (unsigned)lrs.pointer_buffer_size, R_SUCCEEDED(rc) ? path : ("unknown: " + rcStr(rc)).c_str());
+    if (R_FAILED(rc) || strcmp(path, PACKAGE_LR) != 0) {
+      if (rc == KERNELRESULT(ConnectionClosed)) {  // lr dropped that one: a fresh resolver for the redirect
+        serviceClose(&lrs);
+        if (R_FAILED(rc = serviceDispatchIn(&lr, 0, storage, .out_num_objects = 1, .out_objects = &lrs))) { said = "lr resolver: " + rcStr(rc); break; }
+      }
+      memset(path, 0, sizeof path);
+      strncpy(path, PACKAGE_LR, sizeof path - 1);
+      rc = serviceDispatchIn(&lrs, 1, PROGRAM_ID, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_In}, .buffers = {{path, sizeof path}});
+      note("lr redirect: %s", R_SUCCEEDED(rc) ? "OK" : rcStr(rc).c_str());
+      if (R_FAILED(rc)) { said = "lr redirect: " + rcStr(rc); break; }
+    }
 
     // Launch (pm:shell LaunchProgram).
     const struct {
