@@ -21,6 +21,7 @@
 #include "net.h"
 #include "ops.h"
 #include "auth.h"
+#include "pluginctl.h"
 
 std::string g_webPage, g_clientScript, g_favicon;
 #include "buildid.h"
@@ -406,6 +407,7 @@ static void drawHelp(const std::string& host, int port) {
 struct PluginPanel {
   bool running = false, installed = false, upToDate = false, stoppedHere = false;
   bool paused = false;  // running, but waiting while this app serves
+  bool restartable = false;  // A starts the installed plugin: it's newer than the running one, or none runs
   std::string version, sockets;  // of the running plugin
   std::string installedVersion;  // what the app recorded when it installed it ("" unknown)
   double uptime = 0, stopAsk = 0, removeAsk = 0;
@@ -456,14 +458,15 @@ static void drawPluginPanel(const PluginPanel& st) {
     gfx::text("Installed version: " + (st.installedVersion.empty() ? std::string("unknown (installed by an older app)") : st.installedVersion), X, y, 20, MUTED); y += 32;
   }
   if (st.installed && !st.upToDate) {
-    gfx::text(std::string("An updated plugin is available: ") + g_buildLabel + ". Press A to update it, then restart the console.", X, y, 20, ACCENT); y += 32;
-  } else if (st.running && st.version != g_buildLabel) {
-    gfx::text(std::string("The updated plugin is installed: ") + g_buildLabel + ". Restart the console to start it.", X, y, 20, ACCENT); y += 32;
+    gfx::text(std::string("An updated plugin is available: ") + g_buildLabel + ". Press A to update it.", X, y, 20, ACCENT); y += 32;
+  } else if (st.restartable && (st.running || st.paused)) {
+    gfx::text(std::string("The updated plugin is installed: ") + g_buildLabel + ". Press A to start it.", X, y, 20, ACCENT); y += 32;
   }
   y += 12;
   struct A { const char* key; const char* what; bool show; };
   A acts[] = {
-    {"A", st.installed ? "Update the plugin" : "Install the plugin (it starts when the console restarts)", !st.installed || !st.upToDate},
+    {"A", !st.installed ? "Install the plugin" : !st.upToDate ? "Update the plugin" : st.running || st.paused ? "Start the updated plugin" : "Start it now",
+     !st.installed || !st.upToDate || st.restartable},
     {"X", "Stop it until the console restarts (until then, transfers need this app open)", st.running || st.paused},
     {"Y", "Uninstall it (transfers then need this app open)", st.installed || st.running || st.paused},
     {"B", "Close", true},
@@ -599,7 +602,7 @@ int main(int, char**) {
     logf("serving here while the app is open; the background plugin waits");
     return true;
   };
-  if (pluginMode) takeOver();
+  if (pluginMode) { pollPlugin(view); takeOver(); }  // (its version, for the panel)
   if (pluginMode) { logf("the background plugin is running: showing its activity"); pollPlugin(view); }
   else if (!serving) startServer();
   double lastPauseAsk = nowSec();
@@ -651,6 +654,7 @@ int main(int, char**) {
   double cancelAsk = 0;  // X pressed once at this time: press again within 3 s to cancel all
   bool showPanel = false;
   int pendingStop = 0;     // 1 stop, 2 stop and uninstall: done on the frame after "Stopping..." is shown
+  bool pendingRestart = false;  // start the installed plugin in place of the running one (the same way)
   int lastMode = -1;       // 1 showing the plugin, 0 serving here (to reset the speed sample on a change)
   auto say = [&](const std::string& msg, bool bad, double secs = 5) { toast = msg; toastBad = bad; toastUntil = nowSec() + secs; };
   while (appletMainLoop()) {
@@ -678,18 +682,48 @@ int main(int, char**) {
       else if (del) say("Background plugin uninstalled. Keep SW2Transfer open to transfer files.", false, 7);
       else say("Background plugin stopped until the console restarts. Keep SW2Transfer open to transfer files.", false, 7);
     }
+    if (pendingRestart) {  // stop the running plugin and start the installed one, without a console restart
+      pendingRestart = false;
+      std::string e;
+      bool wasShown = pluginMode, wasRunning = pluginMode || pluginPaused, ok = true;
+      if (pluginMode) ok = stopPlugin(e);
+      else if (pluginPaused) ok = stopPausedPlugin(e);
+      if (ok) {
+        ok = pluginStart(bundledPlugin, e);
+        logf("plugin start: %s", e.c_str());
+        if (ok) {
+          if (wasShown) {  // it takes the port again: wait for it, then this app takes over as usual
+            std::string b;
+            for (int i = 0; i < 50 && localHttp("GET", "/api/info", b, 500) != 200; i++) svcSleepThread(100000000ULL);
+            pauseAnswer = 0; lastPauseAsk = 0;
+          } else pluginPaused = true;  // this app has the port: the plugin waits for it
+          { std::lock_guard<std::mutex> lk(view.mu); view.version = g_buildLabel; view.refused = 0; }
+          panel.stoppedHere = false;
+          say(wasRunning ? "The updated background plugin is running" : "The background plugin is running", false, 6);
+        } else {
+          pluginPaused = false;
+          if (wasRunning) panel.stoppedHere = true;
+          if (wasShown) { pluginMode = false; startServer(); }
+          if (!wasRunning && e == "kaiHEN's plugin package isn't there") say("Plugin installed: it starts when the console restarts", false, 7);
+          else say("Could not start the plugin (" + e + "): it starts when the console restarts", true, 8);
+        }
+      } else say("Could not stop the running plugin: " + e, true, 6);
+      refreshPanel();
+    }
     // A opens the panel; inside it A installs or updates and B closes it (this
     // press is used up, so opening never installs).
     if ((down & HidNpadButton_A) && !showHelp && !showPanel) { showPanel = true; panel.stopAsk = panel.removeAsk = 0; refreshPanel(); down = 0; }
     if (showPanel) {  // the panel has the buttons
       double now = nowSec();
       if (down & HidNpadButton_B) { showPanel = false; panel.stopAsk = panel.removeAsk = 0; }
-      if ((down & HidNpadButton_A) && (!panel.installed || !panel.upToDate)) {
+      if ((down & HidNpadButton_A) && (!panel.installed || !panel.upToDate || panel.restartable)) {
         std::string e;
-        bool was = panel.installed;
-        if (installPlugin(bundledPlugin, e)) {
+        bool was = panel.installed, running = pluginMode || pluginPaused;
+        if (panel.installed && panel.upToDate) { pendingRestart = true; say("Starting the updated plugin\xE2\x80\xA6", false, 30); }
+        else if (installPlugin(bundledPlugin, e)) {
           logf(was ? "background plugin updated" : "background plugin installed");
-          say(was ? "Plugin updated: restart the console to start the new version" : "Plugin installed: it starts when the console restarts", false, 6);
+          pendingRestart = true;
+          say(running ? "Plugin updated: starting it\xE2\x80\xA6" : was ? "Plugin updated: starting it\xE2\x80\xA6" : "Plugin installed: starting it\xE2\x80\xA6", false, 30);
         } else say("Could not install the plugin: " + e, true, 6);
         refreshPanel();
       }
@@ -776,7 +810,11 @@ int main(int, char**) {
       active = transfersActive(8.0); totUp = g_bytesUp; totDown = g_bytesDown; conns = g_connections; logs = recentLog(12);
     }
     if ((int)viaPlugin != lastMode) { lastMode = viaPlugin; lastUp = totUp; lastDown = totDown; lastSample = t; }
-    panel.running = viaPlugin; panel.paused = pluginPaused; panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
+    panel.running = viaPlugin; panel.paused = pluginPaused;
+    { std::lock_guard<std::mutex> lk(view.mu);
+      panel.restartable = panel.installed && panel.upToDate &&
+                          ((viaPlugin || pluginPaused) ? !view.version.empty() && view.version != g_buildLabel : true); }
+    panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
     if (t - lastSample >= 0.5) {
       if (!viaPlugin) for (auto& x : active) {  // the plugin's rows come with their speed
         int64_t b = x->bytes;

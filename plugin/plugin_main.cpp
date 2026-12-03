@@ -165,9 +165,9 @@ int main(int, char**) {
       logf("paused while the app serves");
     }
     if (!serving) {
+      struct stat st;  // (also when the app started us again while it had the port)
+      if (stat(STOP_FILE, &st) == 0) { remove(STOP_FILE); logf("stop requested by the app"); break; }
       if (paused) {
-        struct stat st;
-        if (stat(STOP_FILE, &st) == 0) { remove(STOP_FILE); logf("stop requested by the app"); break; }
         // The app binds the ports at once; until it has, they are still free.
         if (armTicksToNs(armGetSystemTick() - pausedAt) < 8000000000ULL) { sleepMs(500); continue; }
       }
