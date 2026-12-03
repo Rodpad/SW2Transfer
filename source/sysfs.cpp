@@ -335,7 +335,13 @@ static std::unique_ptr<Reader> fsOpen(FsFileSystem* fs, std::shared_ptr<void> ke
   auto r = std::make_unique<FsReader>();
   FsPath p(inner);
   Result rc = fsFsOpenFile(fs, p.p, FsOpenMode_Read, &r->f);
-  if (R_FAILED(rc)) { err = "cannot open: error " + rcStr(rc); return nullptr; }
+  if (R_FAILED(rc)) {
+    // 2002-0007 TargetLocked: the console has it open (most system saves).
+    err = R_MODULE(rc) == 2 && R_DESCRIPTION(rc) == 7
+        ? "in use by the console, so it can't be read while the console is running (error " + rcStr(rc) + ")"
+        : "cannot open: error " + rcStr(rc);
+    return nullptr;
+  }
   r->isOpen = true;
   s64 s = 0;
   fsFileGetSize(&r->f, &s);
