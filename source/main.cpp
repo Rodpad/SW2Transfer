@@ -364,11 +364,12 @@ static void drawHelp(const std::string& host, int port) {
     {0, "Web browser (no install)"},
     {1, B + "On a computer or phone on the same network, open  " + url + "  (the fastest way, with the command line below)"},
     {1, B + "Click a folder to open it; uploads go into the folder you are in. Upload files, Upload folder, or drag them onto the page."},
-    {1, B + "Click a file to tick it. Download saves it (several ticked: one transfer.zip). Rename, Delete and New folder manage files."},
+    {1, B + "Click a file to tick it. Download saves it; several ticked files save one by one, and folders come as one zip."},
+    {1, B + "The menu by the folder path also opens Firmware, NAND (system) and Game card (read-only). NAND and game card need this app open."},
     {1, B + "Cancel all (web page), X twice (here) or the cancel command stops every transfer and copy; unfinished ones are deleted."},
     {1, B + "Password: press \xE2\x80\x93 to set, change or remove it. Browsers, FTP and the command line then ask for it."},
     {1, B + "FTP: any FTP client (FileZilla, Cyberduck, WinSCP...), server " + host + ", port 6700, passive mode. Slower: one connection per file."},
-    {1, B + "Background plugin (A): serves transfers from startup, also while games run, without this app open."},
+    {1, B + "Background plugin (A): serves from startup, also during games, while this app is closed. While this app is open, it's paused."},
     {3, ""},
     {0, "Command line (Mac, Windows, Linux with Python 3)"},
     {1, "Get sw2xfer.py from  " + url + "/sw2xfer.py  (or Help on the web page). Start every command with:"},
@@ -421,14 +422,14 @@ static void drawPluginPanel(const PluginPanel& st) {
   const char* about[] = {
     "The plugin runs SW2Transfer in the background from the moment the console starts, also while a game",
     "is running, so this app does not need to be open. It serves at the same address, with the same password.",
-    "While this app is open it serves instead (only the app can open the NAND and the game card); the plugin carries on when it closes.",
+    "While this app is open, the plugin is paused and this app serves instead, which gives NAND and game card access. It resumes once this app closes.",
     "It is a kaiHEN plugin (/kaihen/plugins/sw2transfer.nso), and uses somewhat less memory than this app.",
   };
   for (auto l : about) { gfx::text(l, X, y, 20, MUTED); y += 32; }
   y += 20;
   std::string state; gfx::Color col = MUTED;
   if (st.running) { state = "Running"; col = GREEN; }
-  else if (st.paused) { state = "Running: waiting while this app is open"; col = GREEN; }
+  else if (st.paused) { state = "Online and paused: it will resume once this app closes"; col = GREEN; }
   else if (st.installed && st.stoppedHere) { state = "Stopped until the console restarts"; col = ACCENT; }
   else if (st.installed) { state = "Installed: it starts when the console restarts"; col = BLUE; }
   else state = "Not installed";
@@ -695,7 +696,7 @@ int main(int, char**) {
       lastPauseAsk = nowSec();
       bool idle;
       { std::lock_guard<std::mutex> lk(view.mu); idle = view.ok && view.active.empty(); }
-      if (idle && takeOver()) say("This app serves while it's open: the NAND and the game card can be browsed", false, 6);
+      if (idle && takeOver()) say("The background plugin is paused: this app is serving now, with NAND and game card access", false, 6);
     }
     if (pluginMode) {  // the plugin went away (stopped elsewhere, or failed): serve from here
       int refused;
@@ -813,7 +814,7 @@ int main(int, char**) {
       gfx::rect(px + 18, 22 + 19 - 4, 8, 8, pc, 4);
       gfx::textMid(pill, px + 18 + 8 + 10, 22 + 19, 18, pc, gfx::BOLD);
     } else if (pluginPaused) {
-      const char* note = "Background plugin waiting: it serves again when this app closes";
+      const char* note = "Background plugin is online and paused. It will resume once this app closes.";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     } else if (panel.installed) {
       const char* note = panel.stoppedHere ? "Background plugin stopped until the console restarts" : "Background plugin installed: it starts when the console restarts";

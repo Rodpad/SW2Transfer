@@ -139,7 +139,7 @@ h2 { font-size: 14px; margin: 0; }
 </head>
 <body>
 <header>
-  <h1><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span><span class="bg" id="bgBadge" hidden title="Served by the SW2Transfer background plugin on the Switch: it runs from startup, also while games run, without the app open.">Background</span></h1>
+  <h1><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span><span class="bg" id="bgBadge" hidden title="Served by the SW2Transfer background plugin on your Switch 2. It starts with the console and runs even during games, while the SW2Transfer app is closed.">Background</span></h1>
   <span class="meta" id="free"></span>
   <span class="spacer"></span>
   <label class="opt">Connections
@@ -225,9 +225,24 @@ h2 { font-size: 14px; margin: 0; }
     <li><b>Password:</b> press &minus; on the Switch to set one. This page then asks for it, and keeps you signed in for 12 hours; <b>Sign out</b> ends it early.</li>
     <li><b>Cancel all</b> (under Transfers) stops every transfer and copy, from any device. Unfinished uploads and copies are deleted from the Switch. On the Switch, press X twice; in a terminal, <code>sw2xfer.py cancel</code>.</li>
     <li>Copies run on the Switch and show their progress under Transfers. A copy into the same folder is named &ldquo;name copy&rdquo;. Moves are instant and never replace an existing item.</li>
-    <li><b>Read-only sources</b> in the menu beside the current folder, besides the SD card: <b>Firmware</b> (the installed system titles: each one's <code>exefs</code> and <code>romfs</code>, the encrypted NCAs in <code>raw</code>, and <code>index.txt</code>), <b>NAND (system)</b> (the NAND SYSTEM partition as stored) and <b>Game card</b> (the inserted game card's partitions). Download or copy from them; nothing in them can be uploaded, renamed, moved or deleted. They hold files personal to your console: don't share them.</li>
     <li><b>Download selected</b> saves ticked files into your Downloads folder, each as itself (your browser may ask once to allow several downloads). When a folder is ticked, everything ticked comes as one zip instead, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. The Switch builds the zip as it sends it, so there is no size limit and the download starts straight away; it uses one connection, and if it is interrupted it starts again from the beginning. A file's own <b>Download</b> button always saves just that file.</li>
   </ul>
+  <h3>Firmware, NAND and game card</h3>
+  <p>The menu next to the folder path switches between the SD card and three read-only sources:</p>
+  <ul>
+    <li><b>Firmware</b>: the system software installed on your Switch 2.</li>
+    <li><b>NAND (system)</b>: the console's internal system storage.</li>
+    <li><b>Game card</b>: the game card that is inserted.</li>
+  </ul>
+  <p>You can view, download and copy from them, but nothing in them can be changed. They hold files personal to your console, so don't share them.</p>
+  <p><b>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</b> Firmware works either way.</p>
+  <h3>The SW2Transfer app and the background plugin</h3>
+  <p>Two parts of SW2Transfer can serve this page, at the same address and with the same password:</p>
+  <ul>
+    <li><b>The SW2Transfer app</b>, opened from the Homebrew Menu on your Switch 2. While it is open it serves everything, including NAND and game card access.</li>
+    <li><b>The background plugin</b> (optional: install it from the app by pressing A). It starts with the console and serves while the app is closed, even during games, but without NAND or game card access. The <b>Background</b> badge next to the title shows when it is the one serving.</li>
+  </ul>
+  <p>When you open the app, the plugin pauses and the app takes over; when you close the app, the plugin resumes. This page follows along by itself. If the plugin is in the middle of a transfer, the app waits for it to finish before taking over.</p>
   <h3>Speed settings</h3>
   <p><b>Connections</b> is how many connections are used in all: up to 4 files move at once, and spare connections help big files. <b>Chunk</b> is the piece each one moves at a time. 8 connections with 2 MB chunks were fastest in tests.</p>
   <h3>Command-line client (Mac, Windows, Linux)</h3>
@@ -255,7 +270,7 @@ let waitingForApp = false;  // the listing says to open the app
 let sourcesKey = "";
 function fillSources() {
   const sel = $("source"); sel.innerHTML = "";
-  for (const so of sources) sel.add(new Option(so.name + (so.needsApp && servedBy === "plugin" ? " (needs the app)" : ""), so.path));
+  for (const so of sources) sel.add(new Option(so.name + (so.needsApp && servedBy === "plugin" ? " \u2014 access requires the SW2Transfer app to be open on your Switch 2" : ""), so.path));
   sel.value = srcOf(cwd).path; sel.hidden = sources.length < 2;
 }
 try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
@@ -372,11 +387,17 @@ async function refresh() {
     const tr = document.createElement("tr"), td = document.createElement("td");
     td.className = "empty"; td.colSpan = 6;
     if (err.needsApp) {
-      const what = srcOf(cwd).name;
-      td.innerHTML = `<b></b><br><span></span>`;
-      td.firstChild.textContent = sawApp ? "The SW2Transfer app was closed on the Switch." : "Open the SW2Transfer app on the Switch.";
-      td.lastChild.textContent = (sawApp ? `${what} can only be browsed while the app is open. Open it again` : `${what} can only be browsed while the app is open: the background plugin, which serves while the app is closed, can't open it. Open the app`) +
-        " and this folder opens by itself.";
+      const what = srcOf(cwd).name.replace(/ \(.*\)$/, "");  // "NAND", "Game card"
+      const needs = `${what} access requires the SW2Transfer app to be open on your Switch 2.`;
+      const [title, text, note] = sawApp
+        ? ["The SW2Transfer app was closed on your Switch 2", needs + " Open it again from the Homebrew Menu and this folder will come back by itself.",
+           "The SW2Transfer background plugin has taken over again, so SD card and firmware transfers still work."]
+        : [needs.slice(0, -1), "On your Switch 2, open SW2Transfer from the Homebrew Menu. This folder will open by itself once it starts.",
+           "Right now the SW2Transfer background plugin is serving this page. It handles the SD card and firmware, but it can't access the NAND or the game card."];
+      td.innerHTML = `<b></b><br><span></span><br><i></i>`;
+      td.children[0].textContent = title;
+      td.children[2].textContent = text;
+      td.children[4].textContent = note;
     } else td.textContent = "Cannot list: " + err.message;
     tr.append(td); list.append(tr);
     selUpdate();
