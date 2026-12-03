@@ -420,12 +420,25 @@ static void drawPluginPanel(const PluginPanel& st) {
   gfx::text("Background plugin", M + 8, y, 30, BLUE, gfx::BOLD);
   y += 60;
   const char* about[] = {
-    "The plugin runs SW2Transfer in the background from the moment the console starts, also while a game",
-    "is running, so this app does not need to be open. It uses the same address and the same password.",
-    "While this app is open, the plugin is paused and this app takes over, which gives NAND and game card access. It resumes once this app closes.",
-    "It is a kaiHEN plugin (/kaihen/plugins/sw2transfer.nso), and uses somewhat less memory than this app.",
+    "The background plugin keeps your transfers available from the moment the console starts, even during games, "
+    "without this app open. It uses the same address and the same password as this app.",
+    "While this app is open, the plugin is paused and this app takes over, with NAND and game card access. "
+    "The plugin resumes once this app closes.",
   };
-  for (auto l : about) { gfx::text(l, X, y, 20, MUTED); y += 32; }
+  for (auto para : about) {  // word-wrapped to the panel
+    std::string line, word;
+    auto flush = [&]() { gfx::text(line, X, y, 20, MUTED); y += 32; line.clear(); };
+    for (const char* c = para;; c++) {
+      if (*c && *c != ' ') { word += *c; continue; }
+      std::string next = line.empty() ? word : line + " " + word;
+      if (!line.empty() && gfx::textWidth(next, 20) > WRAP) { flush(); line = word; }
+      else line = next;
+      word.clear();
+      if (!*c) break;
+    }
+    if (!line.empty()) flush();
+    y += 10;
+  }
   y += 20;
   std::string state; gfx::Color col = MUTED;
   if (st.running) { state = "Running"; col = GREEN; }
