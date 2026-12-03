@@ -514,7 +514,10 @@ struct HttpConn : Conn {
       });
       return;
     }
-    if (method == "GET" && reqPath == "/api/zip") {
+    // GET /api/check?dir=&names=  what in a selection the console won't let be
+    // read (files it has open), asked before a transfer starts.
+    if (method == "GET" && (reqPath == "/api/zip" || reqPath == "/api/check")) {
+      const bool check = reqPath == "/api/check";
       std::string dir = vfs::resolve("/", q("dir"));
       std::vector<std::string> names;
       std::string all = q("names");
@@ -525,16 +528,22 @@ struct HttpConn : Conn {
       }
       drainBody();
       // Walking the folders goes through the disk pool.
-      async([dir, names](bool ka) {
+      async([dir, names, check](bool ka) {
         std::string err;
         if (names.empty()) return jsonResponse(400, "{\"ok\":false,\"error\":\"nothing selected\"}", ka);
         auto z = zipstream::build(dir, names, err);
         if (!z) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
+        std::string un = ",\"unreadable\":[";
+        for (size_t i = 0; i < z->leftList.size(); i++)
+          un += std::string(i ? "," : "") + "{\"path\":" + jsonStr(z->leftList[i].first) + ",\"why\":" + jsonStr(z->leftList[i].second) + "}";
+        un += "]";
+        if (check)  // files that will transfer (the note doesn't count)
+          return jsonResponse(200, "{\"ok\":true,\"files\":" + std::to_string(z->files - (z->left ? 1 : 0)) + un + "}", ka);
         std::string t = zipstream::remember(z);
         logf("HTTP zip of %d file(s), %d folder(s) in %s: %lld bytes%s", z->files, z->folders, dir.c_str(), (long long)z->total,
              z->left ? (", " + std::to_string(z->left) + " unreadable left out").c_str() : "");
         return jsonResponse(200, "{\"ok\":true,\"token\":\"" + t + "\",\"size\":" + std::to_string(z->total) + ",\"files\":" +
-                                 std::to_string(z->files) + ",\"folders\":" + std::to_string(z->folders) + ",\"bytes\":" + std::to_string(z->bytes) + ",\"left\":" + std::to_string(z->left) + "}", ka);
+                                 std::to_string(z->files) + ",\"folders\":" + std::to_string(z->folders) + ",\"bytes\":" + std::to_string(z->bytes) + ",\"left\":" + std::to_string(z->left) + un + "}", ka);
       });
       return;
     }
@@ -597,7 +606,8 @@ struct HttpConn : Conn {
         static const char* st[] = {"queued", "running", "done", "failed"};
         s += "{\"id\":" + std::to_string(j->id) + ",\"from\":" + jsonStr(j->from) + ",\"to\":" + jsonStr(j->to) +
              ",\"total\":" + std::to_string(j->total.load()) + ",\"done\":" + std::to_string(j->done.load()) +
-             ",\"state\":\"" + st[j->state.load()] + "\",\"error\":" + jsonStr(j->state == OpJob::FAILED ? j->error : "") + "}";
+             ",\"state\":\"" + st[j->state.load()] + "\",\"error\":" + jsonStr(j->state == OpJob::FAILED ? j->error : "") +
+             ",\"skipped\":" + std::to_string(j->skipped.load()) + "}";
       }
       respond(200, "application/json", s + "]}");
       return finishRequest();

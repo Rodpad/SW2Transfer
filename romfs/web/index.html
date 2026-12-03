@@ -198,6 +198,12 @@ h2 { font-size: 14px; margin: 0; }
   <p id="dupMsg"></p>
   <div class="pickfoot"><button id="dupCancel">Cancel transfer</button><span class="spacer"></span><button id="dupOverAll">Overwrite all</button><button class="primary" id="dupSkipAll">Skip all</button></div>
 </div></dialog>
+<dialog id="lockDlg"><div class="help">
+  <div class="top"><h2 id="lockTitle"></h2></div>
+  <p id="lockMsg"></p>
+  <div class="picklist" id="lockList"></div>
+  <div class="pickfoot"><button id="lockCancel">Cancel</button><span class="spacer"></span><button class="primary" id="lockGo"></button></div>
+</div></dialog>
 <dialog id="viewDlg">
   <div class="vtop"><h2 id="viewName"></h2>
     <span class="seg" role="group" aria-label="Show as"><button id="viewText" title="Show as text, coloured like Notepad++">Text</button><button id="viewHex" title="Show the bytes in hex">Hex</button></span>
@@ -728,8 +734,38 @@ function saveBlob(blob, name) {
 // fit comfortably in memory (a single big file then uses a plain link).
 const BROWSER_MAX = 3.5 * 1073741824;
 
+// NAND and firmware: files the console has open can't be read while it runs.
+// Asked before a transfer starts: start without them, or cancel. true = go.
+async function confirmInUse(items, verb) {  // verb: "download" or "copy"
+  if (!items.length || !items[0].path.startsWith("/:")) return true;
+  const dir = items[0].path.slice(0, items[0].path.lastIndexOf("/")) || "/";
+  let j;
+  try { j = await api("GET", "/api/check", { dir, names: items.map((e) => e.name).join("\n") }); }
+  catch (e) { return true; }  // the transfer itself says what is wrong
+  const un = j.unreadable || [];
+  if (!un.length) return true;
+  return new Promise((resolve) => {
+    const d = $("lockDlg"), n = un.length, none = j.files === 0;
+    const these = n === 1 ? "This file is" : `These ${n} files are`;
+    $("lockTitle").textContent = n === 1 ? "A file is in use by the console" : `${n} files are in use by the console`;
+    $("lockMsg").textContent = none
+      ? `${these} in use by the console, so ${n === 1 ? "it" : "they"} can't be read while it's running. There is nothing else to ${verb}.`
+      : `${these} in use by the console, so ${n === 1 ? "it" : "they"} can't be read while it's running. If you start the ${verb}, everything else transfers and ${n === 1 ? "this file is" : "these are"} left out.`;
+    const list = $("lockList"); list.innerHTML = "";
+    for (const u of un) { const r = document.createElement("div"); r.className = "off"; r.textContent = u.path; r.title = u.why; list.append(r); }
+    $("lockGo").hidden = none;
+    $("lockGo").textContent = `Start the ${verb}`;
+    $("lockCancel").textContent = none ? "OK" : "Cancel";
+    const done = (go) => { d.onclose = null; d.close(); resolve(go); };
+    $("lockGo").onclick = () => done(true);
+    $("lockCancel").onclick = () => done(false);
+    d.onclose = () => resolve(false);  // Esc: cancel
+    d.showModal();
+  });
+}
 async function download(path, size) {
   const name = path.split("/").pop();
+  if (!(await confirmInUse([{ path, name }], "download"))) return;
   if (size > BROWSER_MAX) { location.href = `/dl${enc(path)}?dl=1`; return; }
   const x = addXfer(path, size, false);
   try {
@@ -1018,10 +1054,10 @@ $("selAll").onchange = () => {
   if ($("selAll").checked) for (const e of shown) selected.set(e.path, e); else selected.clear();
   render();
 };
-$("selDownload").onclick = () => {
+$("selDownload").onclick = async () => {
   const items = [...selected.values()];
-  if (items.length === 1 && !items[0].dir) download(items[0].path, items[0].size);  // one file: as itself
-  else if (items.length) downloadZip(items);  // anything more: one zip, folders kept
+  if (items.length === 1 && !items[0].dir) download(items[0].path, items[0].size);  // one file: as itself (asks itself)
+  else if (items.length && await confirmInUse(items, "download")) downloadZip(items);  // anything more: one zip, folders kept
 };
 $("selDelete").onclick = async () => {
   const items = [...selected.values()];
@@ -1095,6 +1131,7 @@ $("pickOk").onclick = async () => {
       await api("POST", "/api/rename", { from: e.path, to: join(dest, e.name) }).catch((x) => errs.push(`${e.name}: ${x.message}`));
     }
   } else {
+    if (!(await confirmInUse(items, "copy"))) return;
     for (const e of items) {
       try {
         const name = await freeName(dest, e.name), to = join(dest, name);

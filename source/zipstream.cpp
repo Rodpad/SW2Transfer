@@ -197,6 +197,7 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
     std::string why;
     if (!sysfs::owns(path) || sysfs::open(path, why)) return false;
     leftOut += rel + ": " + why + "\r\n";
+    z->leftList.push_back({rel, why});
     z->left++;
     return true;
   };

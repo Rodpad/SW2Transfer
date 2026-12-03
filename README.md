@@ -201,9 +201,10 @@ Besides the SD card, the web page's source menu has three read-only sources
 
 You can browse, download and copy from them, by web page, command line or FTP.
 They are read one request at a time, on one connection, which is safest for
-the console. Files the console won't open (most system saves are in use) are
-left out: a zip lists them in `NOT INCLUDED.txt`, and the command line lists
-them at the end.
+the console. Some files are in use by the console (most system saves), so
+they can't be read while it runs. Before a download or copy starts, the web
+page and the command line list them and ask whether to start without them or
+cancel. A zip also lists them in `NOT INCLUDED.txt`.
 Nothing in them can be uploaded, renamed, moved or deleted. What opens depends
 on what the console allows, and `/:firmware/probe.txt` lists every attempt.
 

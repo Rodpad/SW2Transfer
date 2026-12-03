@@ -617,6 +617,40 @@ def cmd_put(cl, a):
     print(f"uploaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {a.connections} connections")
 
 
+def confirm_in_use(paths, verb="download"):
+    """NAND and firmware: files the console has open can't be read while it
+    runs. Lists them and asks whether to start without them (scripts go on)."""
+    if not paths:
+        return True
+    n = len(paths)
+    print(f"{n} file{'s are' if n > 1 else ' is'} in use by the console, so {'they' if n > 1 else 'it'} can't be read while it's running:", file=sys.stderr)
+    for x in paths:
+        print(f"  {x}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        print(f"starting the {verb} without {'them' if n > 1 else 'it'}", file=sys.stderr)
+        return True
+    try:
+        a = input(f"Start the {verb} without {'them' if n > 1 else 'it'}? [y/N] ").strip().lower()
+    except EOFError:
+        a = ""
+    return a[:1] == "y"
+
+
+def in_use(cl, srcs):
+    """The files under srcs (/:... sources only) the console won't let be read."""
+    out = []
+    for s in srcs:
+        if not s.startswith("/:"):
+            continue
+        name = posixpath.basename(s.rstrip("/"))
+        if not name:
+            continue
+        j = cl.api("GET", "/api/check", dir=posixpath.dirname(s.rstrip("/")) or "/", names=name)
+        parent = posixpath.dirname(s.rstrip("/"))
+        out += [parent.rstrip("/") + "/" + u["path"] for u in j.get("unreadable", [])]
+    return out
+
+
 def cmd_get_zip(cl, srcs, dest, on_exists):
     """Everything in srcs as one zip, made by the Switch as it sends it."""
     parent = {posixpath.dirname(s.rstrip("/")) or "/" for s in srcs}
@@ -632,7 +666,11 @@ def cmd_get_zip(cl, srcs, dest, on_exists):
             print(f"skipped {local}: already here", file=sys.stderr)
             return 0
         sys.exit(f"{local} already exists here: add --overwrite-existing")
-    j = cl.api("GET", "/api/zip", dir=parent.pop(), names="\n".join(names))
+    base = parent.pop()
+    j = cl.api("GET", "/api/zip", dir=base, names="\n".join(names))
+    if not confirm_in_use([base.rstrip("/") + "/" + u["path"] for u in j.get("unreadable", [])]):
+        print("cancelled", file=sys.stderr)
+        return 0
     size = j["size"]
     os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
     c = http.client.HTTPConnection(cl.host, cl.port, timeout=120)
@@ -689,10 +727,17 @@ def cmd_get(cl, a):
         os.makedirs(ldir, exist_ok=True)
         for e in remote_list(cl, rpath):
             rp = rpath.rstrip("/") + "/" + e["name"]
+            if rp in locked:
+                continue
             if e["dir"]:
                 get_tree(rp, os.path.join(ldir, e["name"]))
             else:
                 jobs.append((rp, os.path.join(ldir, e["name"]), e["size"]))
+
+    locked = in_use(cl, srcs)
+    if not confirm_in_use(locked):
+        sys.exit("cancelled")
+    locked = set(locked)
 
     for s in srcs:
         e = remote_entry(cl, s)
@@ -700,7 +745,7 @@ def cmd_get(cl, a):
             sys.exit(f"download: {s} not found on the Switch")
         if e["dir"]:
             get_tree(s, os.path.join(dest, os.path.basename(s.rstrip("/")) or "sd"))
-        else:
+        elif s not in locked:
             jobs.append((s, os.path.join(dest, os.path.basename(s)) if into else dest, e["size"]))
     # Firmware, NAND and game card (/:...): one connection, one request at a
     # time is safest for the console (the Switch also reads them one at a time).

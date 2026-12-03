@@ -2,6 +2,7 @@
 // the SD card takes a while, so it runs on its own thread, one job after
 // another, and the page polls /api/jobs for progress.
 #include "ops.h"
+#include "sysfs.h"
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -31,6 +32,13 @@ int64_t treeSize(const std::string& path) {
 bool copyFile(OpJob& j, const std::string& from, const std::string& to) {
   std::string err;
   auto in = vfs::openRead(from, err);
+  if (!in && sysfs::owns(from)) {  // in use by the console: the page said it would be left out
+    int64_t s = 0;
+    vfs::stat(from, &s);
+    j.skipped++; j.total -= s;
+    logf("copy: left out %s: %s", from.c_str(), err.c_str());
+    return true;
+  }
   if (!in) { j.error = from + ": " + err; return false; }
   int64_t size = vfs::size(in.get());
   auto out = vfs::openWrite(to, vfs::TRUNC_FORCE, size, err);

@@ -14,6 +14,7 @@ struct OpJob {
   enum State { QUEUED, RUNNING, DONE, FAILED };
   std::atomic<int> state{QUEUED};
   std::atomic<bool> cancel{false};
+  std::atomic<int> skipped{0};  // system files the console wouldn't open (in use): left out
   std::string error;  // set before state becomes FAILED
   TransferRef stat;
 };
