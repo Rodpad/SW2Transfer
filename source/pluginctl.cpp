@@ -22,7 +22,9 @@
 #include "net.h"
 #include <switch.h>
 #include <kaihen.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 #include <vector>
 
@@ -36,6 +38,25 @@ std::string rcStr(Result rc) {
   char b[32];
   snprintf(b, sizeof b, "%04u-%04u", 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
   return b;
+}
+
+// Each step also goes to plugin-start.txt, which (unlike log.txt) isn't
+// replaced when the app starts again.
+void note(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void note(const char* fmt, ...) {
+  char b[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b, sizeof b, fmt, ap);
+  va_end(ap);
+  logf("plugin start: %s", b);
+  if (FILE* f = fopen("sdmc:/switch/sw2transfer/plugin-start.txt", "a")) {
+    time_t t = time(nullptr);
+    char when[32];
+    strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", gmtime(&t));
+    fprintf(f, "%s  %s\n", when, b);
+    fclose(f);
+  }
 }
 
 std::string readFile(const char* path) {
@@ -181,12 +202,23 @@ bool pluginStart(const std::string& nso, std::string& said) {
     serviceCreate(&lr, lrH); serviceCreate(&pm, pmH); serviceCreate(&dm, dmH);
     lrH = pmH = dmH = INVALID_HANDLE;
 
-    // The old plugin must have gone (pm:dmnt GetProcessId: not found).
+    // The old plugin must have gone. It was asked to stop and has closed its
+    // ports; give its process a few seconds to end, then end it (pm:shell
+    // TerminateProgram): its transfers were already cancelled. pm:dmnt
+    // GetProcessId says whether it runs, if it answers "not found" for a
+    // program that surely isn't running.
     u64 pid = 0;
-    bool gone = false;
-    for (int i = 0; i < 100 && !gone; i++) {
-      gone = R_FAILED(serviceDispatchInOut(&dm, 2, PROGRAM_ID, pid));
-      if (!gone) svcSleepThread(100000000ULL);
+    auto runs = [&](u64 id) { u64 p = 0; bool r = R_SUCCEEDED(serviceDispatchInOut(&dm, 2, id, p)); if (r) pid = p; return r; };
+    bool canTell = !runs(0x04000000000fff00ULL);
+    note("starting; %s", canTell ? "process check works" : "process check doesn't work here: ending the old one to be sure");
+    bool gone = canTell && !runs(PROGRAM_ID);
+    for (int i = 0; i < 50 && canTell && !gone; i++) { svcSleepThread(100000000ULL); gone = !runs(PROGRAM_ID); }
+    if (!gone) {
+      rc = serviceDispatchIn(&pm, 2, PROGRAM_ID);  // TerminateProgram
+      note("old plugin %s: ending it: %s", canTell ? "still running after 5 s" : "may still run", R_SUCCEEDED(rc) ? "ended" : rcStr(rc).c_str());
+      svcSleepThread(1000000000ULL);
+      gone = !canTell || !runs(PROGRAM_ID);
+      for (int i = 0; i < 30 && !gone; i++) { svcSleepThread(100000000ULL); gone = !runs(PROGRAM_ID); }
     }
     if (!gone) { said = "the old plugin is still running"; break; }
 
@@ -206,7 +238,7 @@ bool pluginStart(const std::string& nso, std::string& said) {
     } in = {0, 0, {PROGRAM_ID, NcmStorageId_BuiltInSystem, {}}};
     pid = 0;
     if (R_FAILED(rc = serviceDispatchInOut(&pm, 0, in, pid))) { said = "launch: " + rcStr(rc); break; }
-    logf("plugin start: launched as process %llu", (unsigned long long)pid);
+    note("launched as process %llu", (unsigned long long)pid);
 
     // Its "mig:usr": registered in service space set 1 at once. Asked in that
     // space first, then plainly; each on a fresh SM session from HEN.
@@ -217,8 +249,8 @@ bool pluginStart(const std::string& nso, std::string& said) {
       l->inSpace = way == 0;
       if (R_FAILED(rc = henGetServiceManager(&hen, &l->sm))) { delete l; tried += " (no SM session: " + rcStr(rc) + ")"; continue; }
       const char* how = way == 0 ? "in space 1" : "plainly";
-      if (!lookupWithTimeout(l, 3000)) { tried += std::string(" ") + how + ": no answer;"; logf("plugin start: mig:usr %s: no answer", how); continue; }  // l leaked with its thread
-      logf("plugin start: mig:usr %s: %s", how, R_SUCCEEDED(l->rc) ? "OK" : rcStr(l->rc).c_str());
+      if (!lookupWithTimeout(l, 3000)) { tried += std::string(" ") + how + ": no answer;"; note("its mig:usr %s: no answer", how); continue; }  // l leaked with its thread
+      note("its mig:usr %s: %s", how, R_SUCCEEDED(l->rc) ? "OK" : rcStr(l->rc).c_str());
       if (R_SUCCEEDED(l->rc)) migH = l->out;
       else tried += std::string(" ") + how + ": " + rcStr(l->rc) + ";";
       svcCloseHandle(l->sm);
@@ -245,9 +277,17 @@ bool pluginStart(const std::string& nso, std::string& said) {
   serviceClose(&lrs); serviceClose(&lr); serviceClose(&pm); serviceClose(&dm); serviceClose(&mig);
   svcCloseHandle(smH);
   serviceClose(&hen);
+  note("%s", ok ? "running" : ("failed: " + said).c_str());
   if (FILE* f = fopen("sdmc:/kaihen/plugin-status.txt", "w")) {
     fprintf(f, "sw2transfer: %s\n", ok ? "running (started again by the SW2Transfer app)" : ("not started again by the app: " + said).c_str());
     fclose(f);
   }
   return ok;
+}
+
+bool pluginCanStart() {
+  FILE* f = fopen(PACKAGE, "rb");
+  if (!f) return false;
+  fclose(f);
+  return true;
 }
