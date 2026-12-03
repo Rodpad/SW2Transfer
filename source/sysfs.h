@@ -47,4 +47,9 @@ struct Reader {
 };
 std::unique_ptr<Reader> open(const std::string& path, std::string& err);
 
+// Files never read (decided from the path, no system call): the NAND's
+// Contents (the installed system content). Reading one there locked up the
+// whole console. true: why set.
+bool blocked(const std::string& path, std::string& why);
+
 }  // namespace sysfs

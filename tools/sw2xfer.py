@@ -617,20 +617,31 @@ def cmd_put(cl, a):
     print(f"uploaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {a.connections} connections")
 
 
-def confirm_in_use(paths, verb="download"):
-    """NAND and firmware: files the console has open can't be read while it
-    runs. Lists them and asks whether to start without them (scripts go on)."""
-    if not paths:
+def confirm_in_use(left, verb="download"):
+    """NAND and firmware: files the console has open, and installed system
+    files (never read: that can lock up the console), can't be transferred.
+    left: [(path, blocked)]. Lists them and asks whether to go on without them
+    (scripts go on)."""
+    if not left:
         return True
-    n = len(paths)
-    print(f"{n} file{'s are' if n > 1 else ' is'} in use by the console, so {'they' if n > 1 else 'it'} can't be read while it's running:", file=sys.stderr)
-    for x in paths:
-        print(f"  {x}", file=sys.stderr)
+    n = len(left)
+    for blocked, text in ((False, "in use by the console, so {they} can't currently be read or transferred:"),
+                          (True, "installed system files, which SW2Transfer doesn't read because reading {them} can lock up the console:")):
+        group = [p for p, b in left if b == blocked]
+        if not group:
+            continue
+        k = len(group)
+        head = (f"These {k} files are " if k > 1 else "This file is ") + text.format(they="they" if k > 1 else "it", them="them" if k > 1 else "it")
+        if blocked and k == 1:
+            head = head.replace("installed system files", "an installed system file")
+        print(head, file=sys.stderr)
+        for x in group:
+            print(f"  {x}", file=sys.stderr)
     if not sys.stdin.isatty():
         print(f"starting the {verb} without {'them' if n > 1 else 'it'}", file=sys.stderr)
         return True
     try:
-        a = input(f"Start the {verb} without {'them' if n > 1 else 'it'}? [y/N] ").strip().lower()
+        a = input(f"Continuing will {verb} everything else you asked for, except {'these' if n > 1 else 'this one'}. Continue? [y/N] ").strip().lower()
     except EOFError:
         a = ""
     return a[:1] == "y"
@@ -647,7 +658,7 @@ def in_use(cl, srcs):
             continue
         j = cl.api("GET", "/api/check", dir=posixpath.dirname(s.rstrip("/")) or "/", names=name)
         parent = posixpath.dirname(s.rstrip("/"))
-        out += [parent.rstrip("/") + "/" + u["path"] for u in j.get("unreadable", [])]
+        out += [(parent.rstrip("/") + "/" + u["path"], bool(u.get("blocked"))) for u in j.get("unreadable", [])]
     return out
 
 
@@ -668,7 +679,7 @@ def cmd_get_zip(cl, srcs, dest, on_exists):
         sys.exit(f"{local} already exists here: add --overwrite-existing")
     base = parent.pop()
     j = cl.api("GET", "/api/zip", dir=base, names="\n".join(names))
-    if not confirm_in_use([base.rstrip("/") + "/" + u["path"] for u in j.get("unreadable", [])]):
+    if not confirm_in_use([(base.rstrip("/") + "/" + u["path"], bool(u.get("blocked"))) for u in j.get("unreadable", [])]):
         print("cancelled", file=sys.stderr)
         return 0
     size = j["size"]
@@ -737,7 +748,7 @@ def cmd_get(cl, a):
     locked = in_use(cl, srcs)
     if not confirm_in_use(locked):
         sys.exit("cancelled")
-    locked = set(locked)
+    locked = {p for p, _ in locked}
 
     for s in srcs:
         e = remote_entry(cl, s)

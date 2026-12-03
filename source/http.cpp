@@ -535,7 +535,8 @@ struct HttpConn : Conn {
         if (!z) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
         std::string un = ",\"unreadable\":[";
         for (size_t i = 0; i < z->leftList.size(); i++)
-          un += std::string(i ? "," : "") + "{\"path\":" + jsonStr(z->leftList[i].first) + ",\"why\":" + jsonStr(z->leftList[i].second) + "}";
+          un += std::string(i ? "," : "") + "{\"path\":" + jsonStr(z->leftList[i].name) + ",\"why\":" + jsonStr(z->leftList[i].why) +
+                (z->leftList[i].blocked ? ",\"blocked\":true" : "") + "}";
         un += "]";
         if (check)  // files that will transfer (the note doesn't count)
           return jsonResponse(200, "{\"ok\":true,\"files\":" + std::to_string(z->files - (z->left ? 1 : 0)) + un + "}", ka);

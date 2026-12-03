@@ -245,6 +245,7 @@ h2 { font-size: 14px; margin: 0; }
   </ul>
   <p>You can view, download and copy from them, but nothing in them can be changed. They hold files personal to your console, so don't share them.</p>
   <p><b>NAND and game card access requires the SW2Transfer app to be open on your Switch 2.</b> Firmware works either way.</p>
+  <p>Some files can't be read or transferred. Files in use by the console (most of its system saves) can't currently be read. The installed system files in the NAND's <b>Contents</b> folder are never read, because reading them can lock up the console. Before a download or copy, you're shown which files these are and asked whether to continue without them.</p>
   <h3>The SW2Transfer app and the background plugin</h3>
   <p>This page works with either part of SW2Transfer on your Switch 2, at the same address and with the same password:</p>
   <ul>
@@ -734,6 +735,15 @@ function saveBlob(blob, name) {
 // fit comfortably in memory (a single big file then uses a plain link).
 const BROWSER_MAX = 3.5 * 1073741824;
 
+// Why these files ([{blocked}] from /api/check) can't be read: in use by the
+// console, or installed system files (never read: that can lock it up).
+function whyUnreadable(un) {
+  const n = un.length, sys = un.filter((u) => u.blocked).length, busy = n - sys, mixed = busy > 0 && sys > 0;
+  const they = (k) => (k === 1 ? "it" : "they"), them = (k) => (k === 1 ? "it" : "them");
+  const busyText = (k) => `${mixed ? (k === 1 ? "1 file is" : `${k} files are`) : k === 1 ? "This file is" : `These ${k} files are`} in use by the console, so ${they(k)} can't currently be read or transferred.`;
+  const sysText = (k) => `${mixed ? (k === 1 ? "1 file is an installed system file" : `${k} files are installed system files`) : k === 1 ? "This file is an installed system file" : `These ${k} files are installed system files`}, which SW2Transfer doesn't read because reading ${them(k)} can lock up the console.`;
+  return [busy ? busyText(busy) : "", sys ? sysText(sys) : ""].filter(Boolean).join(" ");
+}
 // NAND and firmware: files the console has open can't be read while it runs.
 // Asked before a transfer starts: start without them, or cancel. true = go.
 async function confirmInUse(items, verb) {  // verb: "download" or "copy"
@@ -746,15 +756,15 @@ async function confirmInUse(items, verb) {  // verb: "download" or "copy"
   if (!un.length) return true;
   return new Promise((resolve) => {
     const d = $("lockDlg"), n = un.length, none = j.files === 0;
-    const these = n === 1 ? "This file is" : `These ${n} files are`;
-    $("lockTitle").textContent = n === 1 ? "A file is in use by the console" : `${n} files are in use by the console`;
-    $("lockMsg").textContent = none
-      ? `${these} in use by the console, so ${n === 1 ? "it" : "they"} can't be read while it's running. There is nothing else to ${verb}.`
-      : `${these} in use by the console, so ${n === 1 ? "it" : "they"} can't be read while it's running. If you start the ${verb}, everything else transfers and ${n === 1 ? "this file is" : "these are"} left out.`;
+    const sys = un.filter((u) => u.blocked).length;
+    $("lockTitle").textContent = !sys ? (n === 1 ? "A file is in use by the console" : `${n} files are in use by the console`)
+                                      : (n === 1 ? "A file can't be transferred" : `${n} files can't be transferred`);
+    $("lockMsg").textContent = [whyUnreadable(un),
+      none ? `There is nothing else to ${verb}.` : `Continuing will ${verb} all files and folders from your selection, except ${n === 1 ? "this one" : "these"}.`].join(" ");
     const list = $("lockList"); list.innerHTML = "";
     for (const u of un) { const r = document.createElement("div"); r.className = "off"; r.textContent = u.path; r.title = u.why; list.append(r); }
     $("lockGo").hidden = none;
-    $("lockGo").textContent = `Start the ${verb}`;
+    $("lockGo").textContent = "Continue";
     $("lockCancel").textContent = none ? "OK" : "Cancel";
     const done = (go) => { d.onclose = null; d.close(); resolve(go); };
     $("lockGo").onclick = () => done(true);
@@ -934,6 +944,12 @@ async function openViewer(path) {
   for (const id of ["viewLang", "viewWrap", "viewText", "viewHex"]) $(id).hidden = image;
   $("viewText").parentElement.hidden = image;
   try {
+    if (f.path.startsWith("/:")) {  // NAND and firmware: in use, or an installed system file? Said, not read.
+      const dir = f.path.slice(0, f.path.lastIndexOf("/")) || "/";
+      const j = await api("GET", "/api/check", { dir, names: f.name }).catch(() => null);
+      if (seq !== viewSeq) return;
+      if (j && (j.unreadable || []).length) { $("viewBody").innerHTML = `<div class="msg">${escHtml(whyUnreadable(j.unreadable))}</div>`; return; }
+    }
     if (image) {
       if (f.size > VIEW_IMAGE_MAX) { $("viewBody").innerHTML = `<div class="msg">This picture is too big to show here (${human(f.size)}; the limit is ${human(VIEW_IMAGE_MAX)}). Download it to see it.</div>`; return; }
       const b = await viewGet(f.path, VIEW_IMAGE_MAX, f.size);

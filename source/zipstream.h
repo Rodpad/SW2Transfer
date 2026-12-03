@@ -39,7 +39,8 @@ struct Zip {
   int64_t bytes = 0;     // file data in it
   int files = 0, folders = 0;
   int left = 0;          // files that can't be read, listed in NOT INCLUDED.txt
-  std::vector<std::pair<std::string, std::string>> leftList;  // (name in the zip, why)
+  struct Left { std::string name, why; bool blocked; };  // blocked: never read (see sysfs::blocked); else in use
+  std::vector<Left> leftList;
 };
 using ZipRef = std::shared_ptr<const Zip>;
 

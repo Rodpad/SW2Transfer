@@ -79,6 +79,15 @@ static int area(const std::string& path, std::string* rest) {
 
 bool owns(const std::string& path) { return area(path, nullptr) >= 0; }
 
+bool blocked(const std::string& path, std::string& why) {
+  std::string rest;
+  if (area(path, &rest) == NAND && (rest == "/Contents" || rest.compare(0, 10, "/Contents/") == 0)) {
+    why = "an installed system file: SW2Transfer doesn't read these, because reading them can lock up the console";
+    return true;
+  }
+  return false;
+}
+
 std::vector<Source> sources() {
   std::vector<Source> out;
   if (enabled())
@@ -1103,6 +1112,7 @@ bool list(const std::string& path, std::vector<vfs::Entry>& out, std::string& er
   return false;
 }
 std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
+  if (blocked(path, err)) return nullptr;
   std::lock_guard<std::recursive_mutex> lk(mu);
   std::string rest;
   int a = area(path, &rest);
@@ -1167,6 +1177,7 @@ struct FdReader : Reader {
   }
 };
 std::unique_ptr<Reader> open(const std::string& path, std::string& err) {
+  if (blocked(path, err)) return nullptr;
   if (stat(path, nullptr) != vfs::FILE_) { err = "no such file"; return nullptr; }
   auto r = std::make_unique<FdReader>();
   r->fd = ::open(real(path).c_str(), O_RDONLY);

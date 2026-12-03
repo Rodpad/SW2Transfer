@@ -195,9 +195,11 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
   std::string leftOut;
   auto skip = [&](const std::string& path, const std::string& rel) {
     std::string why;
-    if (!sysfs::owns(path) || sysfs::open(path, why)) return false;
+    if (!sysfs::owns(path)) return false;
+    bool blocked = sysfs::blocked(path, why);
+    if (!blocked && sysfs::open(path, why)) return false;
     leftOut += rel + ": " + why + "\r\n";
-    z->leftList.push_back({rel, why});
+    z->leftList.push_back({rel, why, blocked});
     z->left++;
     return true;
   };
@@ -232,7 +234,7 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
   }
   if (z->left) {
     Entry n; n.name = "NOT INCLUDED.txt"; n.made = true; n.mtime = (int64_t)time(nullptr);
-    n.text = "These files are not in this zip because the console wouldn't open them:\r\n\r\n" + leftOut;
+    n.text = "These files can't be read or transferred, so they are not in this zip:\r\n\r\n" + leftOut;
     n.size = (int64_t)n.text.size();
     z->e.push_back(n); z->files++; z->bytes += n.size;
   }
