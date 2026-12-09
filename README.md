@@ -57,8 +57,10 @@ command line and FTP are always available: no need to open the app first,
 and transfers keep working while a game is running.
 
 - **Install it from the app:** press **A** to open the plugin panel, then **A**
-  again, and restart the console (kaiHEN starts plugins only at startup). The
-  plugin travels inside the app, so there is nothing else to download.
+  again. With a kaiHEN that can start plugins while the console runs (newer
+  than 20261201.1), it starts at once; with an older kaiHEN, restart the
+  console (it starts plugins only at startup). The plugin travels inside the
+  app, so there is nothing else to download.
 - **Same address, same password, same speed tricks:** web page, command line
   and FTP on the usual ports, with the multi-connection transfers, 4 files at
   once and Cancel all.
@@ -68,9 +70,15 @@ and transfers keep working while a game is running.
   Help work as usual. The web page shows a **Background** badge, and
   `sw2xfer.py info` says so too.
 - **Updating:** a new app carries the matching plugin. The plugin panel shows
-  the installed version and, when the app has a newer one, "An updated plugin
-  is available": press **A**, then restart.
-- **Stop** (X in the panel) stops it until the console restarts; **Uninstall**
+  the installed version and, when the app has a newer one, "An update is
+  available": press **A**. With a newer kaiHEN the app stops the old plugin
+  (it cancels its transfers and removes unfinished uploads first) and kaiHEN
+  starts the new one, no console restart needed; with an older kaiHEN,
+  restart the console. While the plugin still has transfers in progress, A
+  only updates the file: once they finish and the app has taken over, A
+  starts the update.
+- **Stop** (X in the panel) stops it until the console restarts (with a newer
+  kaiHEN, until A starts it again); **Uninstall**
   (Y) stops it and deletes it. Both cancel transfers going through it; from
   then on, SW2Transfer must be open to transfer files.
 - It uses somewhat less memory than the app (a 64 MB heap, half the app's
@@ -207,7 +215,7 @@ python3 sw2xfer.py --host <switch-ip> mv /path/a /path/b
 | `GET /api/screen` | PNG of the Switch screen (from memory, nothing saved; app only) |
 | `GET /api/status` | totals, transfers and recent log lines, tab-separated (what the app's screen shows) |
 | `GET /api/speed?bytes=N`, `PUT /api/speed` | network speed test from and to memory (no SD card access) |
-| `POST /api/reload`, `POST /api/stop`, `POST /api/pause` | from the console itself only: re-read the password; stop the plugin until restart; pause the plugin while the app is open |
+| `POST /api/reload`, `POST /api/stop`, `POST /api/pause` | from the console itself only: re-read the password; stop the plugin; pause the plugin while the app is open |
 | `GET /sw2xfer.py`, `/favicon.png` | the client script, the app icon |
 
 With a password set, every request except the page, its icon, the client

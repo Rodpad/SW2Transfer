@@ -89,6 +89,44 @@ static std::string initSockets() {
 
 static void sleepMs(int ms) { svcSleepThread((u64)ms * 1000000ULL); }
 
+// ---------------------------------------------------------------- kaiHEN's stop and restart
+// kaiHEN from December 2026 can stop and restart plugins while the console
+// runs (libkaihen/PLUGINS.md). Before it does, it asks the plugin to close; a
+// plugin that accepts gets the time to clean up, as /api/stop does: its
+// transfers are cancelled and unfinished uploads removed. Accepting needs a
+// published service (with no commands of its own here). Built with a devkit
+// from before that (no HEN_PLUGIN_CONTROL_REQUEST_EXIT), kaiHEN ends the
+// plugin at once instead; the app always stops it with /api/stop first.
+#ifdef HEN_PLUGIN_CONTROL_REQUEST_EXIT
+#define SW2_HEN_EXIT 1
+static PluginService g_service;
+static bool g_serviceUp = false;
+static Handle g_exitEvent = INVALID_HANDLE;
+static Result noCommands(u32, const void*, size_t, void*, size_t* outSize, void*) {
+  *outSize = 0;
+  return KAIHEN_RESULT_UNKNOWN_COMMAND;
+}
+static void startService(Handle control) {
+  Result rc = pluginServiceStart(&g_service, control, noCommands, nullptr);
+  if (R_SUCCEEDED(rc)) {
+    g_serviceUp = true;
+    rc = pluginServiceAcceptExit(&g_service, &g_exitEvent);
+    if (R_FAILED(rc)) g_exitEvent = INVALID_HANDLE;
+  }
+  logf("kaiHEN's stop and restart: %s (0x%x)", R_SUCCEEDED(rc) ? "cleans up first" : "ends the plugin at once", rc);
+}
+static bool henAsksToClose() {
+  return g_exitEvent != INVALID_HANDLE && R_SUCCEEDED(svcWaitSynchronizationSingle(g_exitEvent, 0));
+}
+static void stopService() {
+  if (g_serviceUp) pluginServiceStop(&g_service);  // (also closes the exit event)
+  g_serviceUp = false;
+}
+#else
+static bool henAsksToClose() { return false; }
+static void stopService() {}
+#endif
+
 static time_t settingsTime(const char* path) {
   struct stat st;
   return stat(path, &st) == 0 ? st.st_mtime : 0;
@@ -96,7 +134,12 @@ static time_t settingsTime(const char* path) {
 
 int main(int, char**) {
   Handle ready;
+#ifdef SW2_HEN_EXIT
+  Handle control = INVALID_HANDLE;
+  if (R_FAILED(pluginRuntimeInitializeWithService(&ready, &control))) return 1;
+#else
   if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
+#endif
   sysfs::captureRoot();  // before fsInitialize turns the bootstrap's FS root into the shared session
 
   FsFileSystem sd;
@@ -134,10 +177,13 @@ int main(int, char**) {
     logf("cores allowed 0x%llx, memory used %llu of %llu KB, clock %lld", (unsigned long long)mask,
          (unsigned long long)(used >> 10), (unsigned long long)(total >> 10), (long long)time(nullptr));
   }
+#ifdef SW2_HEN_EXIT
+  startService(control);  // before ready: HEN may ask to close from then on
+#endif
   // Ready as soon as our own setup is done; the network may come up later.
   svcSignalEvent(ready);
   logf("ready signalled");
-  if (sockMode.empty()) { pluginRuntimeExit(); return 1; }
+  if (sockMode.empty()) { stopService(); pluginRuntimeExit(); return 1; }
 
   ServerConfig cfg;
   cfg.netThreads = 2;
@@ -153,7 +199,9 @@ int main(int, char**) {
   remove(STOP_FILE);
   bool paused = false;
   u64 pausedAt = 0;
+  bool henClose = false;  // kaiHEN asked us to close (a stop or restart from homebrew)
   for (;;) {
+    if (henAsksToClose()) { henClose = true; logf("kaiHEN asked the plugin to close"); break; }
     if (g_pauseRequested) {
       g_pauseRequested = false;
       sleepMs(300);  // the answer leaves first
@@ -200,8 +248,9 @@ int main(int, char**) {
       serving = false;
     }
   }
-  // Stopped from the app: give the answer to /api/stop time to leave, then end
-  // the process. kaiHEN starts it again at the next restart.
+  // Stopped from the app or by kaiHEN: give the answer to /api/stop time to
+  // leave, then end the process. kaiHEN starts it again at the next console
+  // restart, or when the app (or other homebrew) asks it to.
   // Transfers in progress are cancelled (unfinished uploads removed) while
   // the server still runs, so their connections see it and close.
   sleepMs(300);
@@ -211,8 +260,9 @@ int main(int, char**) {
     serverStop();
   }
   opsStop();  // waits for the clean-up of unfinished uploads
-  logf("stopped until the console restarts");
+  logf(henClose ? "closed for kaiHEN" : "stopped");
   socketExit();
+  stopService();
   pluginRuntimeExit();
   return 0;
 }
