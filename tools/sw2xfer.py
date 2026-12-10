@@ -12,6 +12,7 @@ across all 8 connections.
       --zip: everything as one zip instead (folders kept), e.g. download --zip /a /b ~/Desktop
   sw2xfer.py ls /path                              list a folder
   sw2xfer.py mkdir /path/new   |  rm /path [-r]  |  mv /a /b
+  sw2xfer.py checksum /path/file [...]             SHA-256 of files on the Switch (worked out there)
   sw2xfer.py cancel                                stop every transfer and copy (any device)
   sw2xfer.py logout                                forget the saved password sign-in
 
@@ -63,7 +64,7 @@ def human(n):
 
 
 class Cancelled(RuntimeError):
-    """The transfer was cancelled (Cancel all on the Switch, the web page or `cancel`)."""
+    """The transfer was cancelled (Cancel transfers on the Switch, the web page or `cancel`)."""
 
 
 class Unreadable(RuntimeError):
@@ -772,6 +773,34 @@ def cmd_ls(cl, a):
         print(f"{'<dir>':>12}  {e['name']}/" if e["dir"] else f"{e['size']:>12}  {e['name']}")
 
 
+def cmd_checksum(cl, a):
+    # The Switch reads each file and works out its SHA-256; printed like sha256sum.
+    if not a.paths:
+        raise RuntimeError("give one or more files on the Switch, e.g. checksum /path/file")
+    for path in a.paths:
+        job = cl.api("POST", "/api/checksum", path=path)["job"]
+        shown = False
+        while True:
+            j = next((j for j in cl.api("GET", "/api/jobs")["jobs"] if j["id"] == job), None)
+            if j is None:
+                raise RuntimeError(f"{path}: the Switch lost track of the checksum")
+            if j["state"] == "done":
+                if shown:
+                    sys.stderr.write("\r" + " " * 60 + "\r")
+                print(f"{j['sha256']}  {path}")
+                break
+            if j["state"] == "failed":
+                if shown:
+                    sys.stderr.write("\n")
+                raise Cancelled() if j["error"] == "cancelled" else RuntimeError(f"{path}: {j['error']}")
+            if j["total"] > (64 << 20) and sys.stderr.isatty():
+                pct = 100 * j["done"] / j["total"] if j["total"] else 0
+                sys.stderr.write(f"\rchecksum {pct:5.1f}%  {posixpath.basename(path)[:40]}")
+                sys.stderr.flush()
+                shown = True
+            time.sleep(0.3)
+
+
 def cmd_bench(cl, a):
     import tempfile
     size = a.size
@@ -801,8 +830,8 @@ def cmd_bench(cl, a):
 def main():
     p = argparse.ArgumentParser(description="Multi-connection transfers to SW2Transfer on the Switch 2.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    p.add_argument("cmd", choices=["upload", "download", "ls", "mkdir", "rm", "mv", "cancel", "logout", "bench", "info", "put", "get"], metavar="command",
-                   help="upload, download, ls, mkdir, rm, mv, cancel, logout, bench, info")
+    p.add_argument("cmd", choices=["upload", "download", "ls", "mkdir", "rm", "mv", "checksum", "cancel", "logout", "bench", "info", "put", "get"], metavar="command",
+                   help="upload, download, ls, mkdir, rm, mv, checksum, cancel, logout, bench, info")
     p.add_argument("paths", nargs="*")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=6967)
@@ -838,6 +867,8 @@ def main():
         elif a.cmd == "mv":
             cl.api("POST", "/api/rename", **{"from": a.paths[0], "to": a.paths[1]})
             print(f"moved {a.paths[0]} -> {a.paths[1]}")
+        elif a.cmd == "checksum":
+            cmd_checksum(cl, a)
         elif a.cmd == "logout":
             t = load_tokens()
             t.pop(cl.key, None)

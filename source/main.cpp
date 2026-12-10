@@ -415,8 +415,8 @@ static void drawHelp(const std::string& host, int port) {
     {0, "Web browser (no install)"},
     {1, B + "On a computer or phone on the same network, open " + url + " (the fastest way, with the command line below)"},
     {1, B + "Click a folder to open it; uploads go into the folder you are in. Upload files, Upload folder, or drag them onto the page."},
-    {1, B + "Click a file to tick it. Download saves one file as itself; anything more comes as one zip. View shows a file without downloading it."},
-    {1, B + "Cancel all (on the web page or here) or the cancel command stops every transfer and copy. Unfinished files are deleted."},
+    {1, B + "Click a file to show its buttons; the box ticks it. Download saves one file as itself; anything more comes as one zip. View shows a file without downloading it. Checksum shows its SHA-256 checksum."},
+    {1, B + "Cancel transfers (on the web page or here) or the cancel command stops every transfer and copy. Unfinished files are deleted."},
     {1, B + "Password: choose Password here to set, change or remove it. Browsers, FTP and the command line then ask for it."},
     {1, B + "FTP: use any FTP client (FileZilla, Cyberduck, WinSCP...) with server " + host + ", port 6700 and passive mode. If you set a password, use it here too; you don't need a user name."},
     {1, B + "Background plugin (in Updates here): lets you transfer files from the moment your console starts, even while you play, without opening this app. It updates by itself when you open this app."},
@@ -447,6 +447,7 @@ static void drawHelp(const std::string& host, int port) {
     {"mkdir", "Make a new folder on the Switch."},
     {"rm", "Delete a file. Add -r to delete a folder."},
     {"mv", "Move or rename a file or folder."},
+    {"checksum", "Show a file's SHA-256 checksum, worked out on the Switch."},
     {"cancel", "Stop every transfer and copy, from any device."},
     {"info", "Show the Switch's name, version and free space."},
     {"logout", "Forget the password saved on this computer."},
@@ -1023,7 +1024,7 @@ int main(int argc, char** argv) {
     if ((down & HidNpadButton_B) && !showHelp && !showPanel && !confirmKind) break;
     if (down & HidNpadButton_B) showHelp = false;
     if ((down & HidNpadButton_X) && !showHelp)
-      ask(C_CANCEL_ALL, "Cancel all transfers? Every transfer and copy will stop, and unfinished files will be deleted.", "Cancel all", "Keep them");
+      ask(C_CANCEL_ALL, "Cancel all transfers? Every transfer and copy will stop, and unfinished files will be deleted.", "Cancel transfers", "Keep them");
     double t = nowSec();
     // What to show: the plugin's numbers, or this app's own server.
     std::vector<TransferRef> active;
@@ -1260,7 +1261,7 @@ int main(int argc, char** argv) {
         gfx::text(state, M + 24 + inner - sw, ry, 16, live || cancelled ? col : MUTED, gfx::MONO);
         size_t slash = x->path.find_last_of('/');
         std::string fname = slash == std::string::npos ? x->path : x->path.substr(slash + 1);
-        std::string verb = x->copy ? "Copy to  " : x->upload ? "Upload  " : "Download  ";
+        std::string verb = x->via == "checksum" ? "Checksum  " : x->copy ? "Copy to  " : x->upload ? "Upload  " : "Download  ";
         float vw = gfx::textWidth(verb, 17, gfx::BOLD);
         gfx::text(verb, M + 24, ry, 17, live || cancelled ? col : MUTED, gfx::BOLD);
         gfx::text(gfx::ellipsize(fname, inner - vw - sw - 16, 17), M + 24 + vw, ry, 17, live ? TEXT : MUTED);
@@ -1307,7 +1308,7 @@ int main(int argc, char** argv) {
     {  // buttons under the log: press them, or tap them
       // (the keys are what the main loop acts on; only Exit's, + and B, are shown and work on their own)
       struct B { const char* key; const char* label; u64 code; } bs[] = {
-        {"", "Updates", HidNpadButton_A}, {"", "Password", HidNpadButton_Minus}, {"", "Cancel all", HidNpadButton_X},
+        {"", "Cancel transfers", HidNpadButton_X}, {"", "Password", HidNpadButton_Minus}, {"", "Updates", HidNpadButton_A},
         {"", "Help", HidNpadButton_Y}, {"+/B", "Exit", HidNpadButton_Plus}};
       g_focusCode = showHelp || showPanel || confirmKind ? 0 : mainFocus;
       // the largest text (22 down to 16) at which the row fits the right column

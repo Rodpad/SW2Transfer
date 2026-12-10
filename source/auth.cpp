@@ -126,6 +126,18 @@ bool save() {
 
 std::string sha256Hex(const std::string& data) { Sha256 s; s.update(data.data(), data.size()); uint8_t o[32]; s.final(o); return hex(std::string((char*)o, 32)); }
 
+#ifdef __SWITCH__
+Sha256Stream::Sha256Stream() : ctx(new Sha256Context) { sha256ContextCreate((Sha256Context*)ctx); }
+Sha256Stream::~Sha256Stream() { delete (Sha256Context*)ctx; }
+void Sha256Stream::update(const void* d, size_t l) { sha256ContextUpdate((Sha256Context*)ctx, d, l); }
+std::string Sha256Stream::hex() { uint8_t o[32]; sha256ContextGetHash((Sha256Context*)ctx, o); return auth::hex(std::string((char*)o, 32)); }
+#else
+Sha256Stream::Sha256Stream() : ctx(new Sha256) {}
+Sha256Stream::~Sha256Stream() { delete (Sha256*)ctx; }
+void Sha256Stream::update(const void* d, size_t l) { ((Sha256*)ctx)->update(d, l); }
+std::string Sha256Stream::hex() { uint8_t o[32]; ((Sha256*)ctx)->final(o); return auth::hex(std::string((char*)o, 32)); }
+#endif
+
 std::string pbkdf2Hex(const std::string& pw, const std::string& s, int it) { return hex(pbkdf2(pw, s, it)); }
 
 void init(const std::string& settingsPath) {

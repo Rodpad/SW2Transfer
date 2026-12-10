@@ -107,7 +107,9 @@ TransferRef transferAttach(const std::string& path, bool upload, int64_t total, 
   double t = nowSec();
   for (auto& x : transfers) {
     // A file being moved again after a pause (a new run) starts fresh.
-    if (x->path == path && x->upload == upload && (x->conns > 0 || t - x->lastActive < 2.0)) {
+    // (A checksum has a row of its own, even beside a download of the same file.)
+    if (x->path == path && x->upload == upload && (x->via == "checksum") == (strcmp(via, "checksum") == 0) &&
+        (x->conns > 0 || t - x->lastActive < 2.0)) {
       x->conns++; x->lastActive = t;
       if (x->conns > x->peakConns) x->peakConns = x->conns.load();
       if (total >= 0) x->total = total;

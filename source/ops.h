@@ -1,4 +1,4 @@
-// Background copy jobs for the web page.
+// Background copy and checksum jobs for the web page.
 #pragma once
 #include <atomic>
 #include <functional>
@@ -15,6 +15,8 @@ struct OpJob {
   std::atomic<int> state{QUEUED};
   std::atomic<bool> cancel{false};
   std::atomic<int> skipped{0};  // system files the console wouldn't open (in use): left out
+  bool checksum = false;  // a checksum of `from` instead of a copy (`to` is empty)
+  std::string sha256;     // the checksum, set before state becomes DONE
   std::string error;  // set before state becomes FAILED
   TransferRef stat;
 };
@@ -22,6 +24,10 @@ struct OpJob {
 // Queues a copy of a file or folder (with everything in it) to `to`, which
 // must not exist yet. Returns null with err if it cannot start.
 std::shared_ptr<OpJob> opsCopy(const std::string& from, const std::string& to, std::string& err);
+// Queues working out a file's SHA-256 (it reads the whole file, so a big one
+// takes as long as reading it from the card). Returns null with err if it
+// cannot start.
+std::shared_ptr<OpJob> opsChecksum(const std::string& path, std::string& err);
 std::vector<std::shared_ptr<OpJob>> opsJobs();
 void opsStop();
 // Runs fn on the background worker (no detached threads: on the Switch

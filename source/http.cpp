@@ -580,6 +580,14 @@ struct HttpConn : Conn {
       else respond(200, "application/json", "{\"ok\":true,\"job\":" + std::to_string(j->id) + "}");
       return finishRequest();
     }
+    if (method == "POST" && reqPath == "/api/checksum") {  // SHA-256 of a file, as a job (see /api/jobs)
+      std::string err;
+      drainBody();
+      auto j = opsChecksum(vfs::resolve("/", q("path")), err);
+      if (!j) error(409, err);
+      else respond(200, "application/json", "{\"ok\":true,\"job\":" + std::to_string(j->id) + "}");
+      return finishRequest();
+    }
     if (method == "GET" && reqPath == "/api/screen") {  // picture of the Switch screen (PNG, nothing saved)
 #ifdef SW2_PLUGIN
       respond(404, "application/json", "{\"ok\":false,\"error\":\"the background plugin has no screen\"}");
@@ -608,7 +616,8 @@ struct HttpConn : Conn {
         s += "{\"id\":" + std::to_string(j->id) + ",\"from\":" + jsonStr(j->from) + ",\"to\":" + jsonStr(j->to) +
              ",\"total\":" + std::to_string(j->total.load()) + ",\"done\":" + std::to_string(j->done.load()) +
              ",\"state\":\"" + st[j->state.load()] + "\",\"error\":" + jsonStr(j->state == OpJob::FAILED ? j->error : "") +
-             ",\"skipped\":" + std::to_string(j->skipped.load()) + "}";
+             ",\"skipped\":" + std::to_string(j->skipped.load()) +
+             (j->checksum ? ",\"checksum\":true,\"sha256\":" + jsonStr(j->state == OpJob::DONE ? j->sha256 : "") : std::string()) + "}";
       }
       respond(200, "application/json", s + "]}");
       return finishRequest();

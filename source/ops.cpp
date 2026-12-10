@@ -1,7 +1,8 @@
-// Background file operations (copy) for the web page: copying gigabytes on
+// Background file operations (copy, checksum) for the web page: copying gigabytes on
 // the SD card takes a while, so it runs on its own thread, one job after
 // another, and the page polls /api/jobs for progress.
 #include "ops.h"
+#include "auth.h"
 #include "sysfs.h"
 #include <condition_variable>
 #include <deque>
@@ -67,6 +68,32 @@ bool copyTree(OpJob& j, const std::string& from, const std::string& to) {
   return true;
 }
 
+// SHA-256 of one file. A file the console or a game has open for writing
+// can't be opened; one that changes size while it is read gets no checksum.
+bool checksumFile(OpJob& j) {
+  std::string err;
+  auto in = vfs::openRead(j.from, err);
+  if (!in) { j.error = "The file couldn't be opened. It may be in use, so try again later."; logf("checksum: %s: %s", j.from.c_str(), err.c_str()); return false; }
+  int64_t size = vfs::size(in.get());
+  j.total = size;
+  auth::Sha256Stream h;
+  std::vector<char> buf(4 << 20);
+  for (int64_t off = 0; off < size;) {
+    if (j.cancel) { j.error = "cancelled"; return false; }
+    size_t n = (size_t)std::min<int64_t>(buf.size(), size - off);
+    int64_t got = vfs::read(in.get(), off, buf.data(), n);
+    if (got <= 0) { j.error = "The file couldn't be read. It may be in use, so try again later."; return false; }
+    h.update(buf.data(), (size_t)got);
+    off += got; j.done += got;
+    if (j.stat) { j.stat->bytes += got; j.stat->lastActive = nowSec(); }
+  }
+  in.reset();
+  int64_t now = -1;
+  if (vfs::stat(j.from, &now) != vfs::FILE_ || now != size) { j.error = "The file changed while its checksum was being worked out. Try again."; return false; }
+  j.sha256 = h.hex();
+  return true;
+}
+
 void run() {
   for (;;) {
     std::shared_ptr<OpJob> j;
@@ -80,6 +107,17 @@ void run() {
     }
     if (task) { task(); continue; }
     j->state = OpJob::RUNNING;
+    if (j->checksum) {
+      int64_t s = 0; vfs::stat(j->from, &s);
+      j->total = s;
+      j->stat = transferAttach(j->from, false, s, "checksum");
+      j->stat->copy = true;  // on the card, not over the network
+      bool ok = checksumFile(*j);
+      transferDetach(j->stat);
+      logf("checksum %s: %s", j->from.c_str(), ok ? j->sha256.c_str() : j->error.c_str());
+      j->state = ok ? OpJob::DONE : OpJob::FAILED;
+      continue;
+    }
     j->total = treeSize(j->from);
     j->stat = transferAttach(j->to, true, j->total);
     j->stat->copy = true;
@@ -105,6 +143,22 @@ std::shared_ptr<OpJob> opsCopy(const std::string& from, const std::string& to, s
   if (to == from || to.compare(0, from.size() + 1, from + "/") == 0) { err = "cannot copy a folder into itself"; return nullptr; }
   auto j = std::make_shared<OpJob>();
   j->from = from; j->to = to;
+  std::lock_guard<std::mutex> lk(mu);
+  j->id = nextId++;
+  queue.push_back(j);
+  all.push_back(j);
+  if (all.size() > 200) all.erase(all.begin());
+  if (!worker.joinable()) worker.start(run);
+  cv.notify_one();
+  return j;
+}
+
+std::shared_ptr<OpJob> opsChecksum(const std::string& path, std::string& err) {
+  vfs::Kind k = vfs::stat(path);
+  if (k == vfs::NONE) { err = "not found: " + path; return nullptr; }
+  if (k != vfs::FILE_) { err = "only files have a checksum"; return nullptr; }
+  auto j = std::make_shared<OpJob>();
+  j->from = path; j->checksum = true;
   std::lock_guard<std::mutex> lk(mu);
   j->id = nextId++;
   queue.push_back(j);

@@ -6,7 +6,9 @@ a **command-line client** and **FTP**. It can also run as a **background
 plugin**, so transfers work from the moment the console starts, even while a
 game is running, without the app open. It keeps itself up to date: from
 2.2.0 the app finds new releases on GitHub and updates itself, and from 2.1.0
-a new app updates the plugin, with no need to restart kaiHEN.
+a new app updates the plugin, with no need to restart kaiHEN. It can also
+**checksum** a file: it works out the file's SHA-256 on the Switch, so you can
+check it against the original without downloading it.
 
 One file can be read or written by many TCP connections at once, each moving a
 different byte range, which is much faster than a single stream.
@@ -48,14 +50,14 @@ pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and o
 
 | Button | Action |
 |---|---|
-| Updates | Update the app; install, update or uninstall the background plugin |
+| Cancel transfers | Cancel all transfers and copies (after a confirmation) |
 | Password | Set, change or remove the password |
-| Cancel all | Cancel all transfers and copies (after a confirmation) |
+| Updates | Update the app; install, update or uninstall the background plugin |
 | Help | Help |
 | Exit (+/B) | Exit |
 
 Anything that can't be undone, or that waits for a kaiHEN restart (Cancel
-all, installing, updating when the update can't start at once, uninstalling), asks
+transfers, installing, updating when the update can't start at once, uninstalling), asks
 first with two buttons: Cancel (the one chosen at first, also B) and the
 action.
 
@@ -84,12 +86,12 @@ and transfers keep working while a game is running.
   so there is nothing else to download.
 - **Same address, same password, same speed tricks:** web page, command line
   and FTP on the usual ports, with the multi-connection transfers, 4 files at
-  once and Cancel all.
+  once and Cancel transfers.
 - **The app becomes its screen:** while the plugin runs, opening the app does
   not start a second server. It shows the plugin's transfers, speed and log
-  (and a green "Background plugin running" pill), and Password, Cancel all and
-  Help work as usual. The web page shows a **Background** badge, and
-  `sw2xfer.py info` says so too.
+  (and a green "Background plugin running" pill), and Password, Cancel transfers and
+  Help work as usual. `sw2xfer.py info` says when the plugin is the one
+  serving.
 - **Updates itself (from 2.1.0):** a new app carries the matching plugin.
   Open the app and it updates a 2.1.0 or later plugin by itself, without
   restarting kaiHEN, and says "The background plugin has updated to v…".
@@ -151,7 +153,7 @@ unencrypted, unlike the web page's sign-in.
 FTP uses the same file layer as the web page, so clients that move several
 files at once (FileZilla) or one file in parts (`lftp -e "pget -n 8 ..."`, or
 `mirror -P` for folders) get the multi-connection speed: `REST` works for both
-downloads and uploads, so parts can be written at their offsets. Cancel all
+downloads and uploads, so parts can be written at their offsets. Cancel transfers
 stops FTP transfers too.
 
 ## Password protection
@@ -186,8 +188,8 @@ everything with examples).
 
 - Uploads go into the folder you are in: Upload files, Upload folder, or drag
   files and folders onto the page (subfolders are kept).
-- Each file has a Download button that saves just that file; clicking a file
-  ticks it. Download selected saves one ticked file as it is; anything more
+- Each file has a Download button that saves just that file; the box at the
+  start of a row ticks it. Download selected saves one ticked file as it is; anything more
   comes as one zip, folders kept (one folder as `<folder>.zip`, several items
   as `transfer.zip`). The Switch builds the zip as it sends it, so there is no
   size limit; it uses one connection, and an interrupted zip starts again from
@@ -202,7 +204,7 @@ everything with examples).
   not checked up front). You are asked once: Overwrite all, Skip all or Cancel
   transfer, which stops that upload and removes the files it had started. On
   the command line, `--overwrite-existing` or `--skip-existing` decide ahead of time.
-- Cancel all (web page or Switch, where it asks first) or `sw2xfer.py cancel` stops every
+- Cancel transfers (web page or Switch, where it asks first) or `sw2xfer.py cancel` stops every
   transfer and copy, from any device; unfinished uploads and copies are
   deleted from the SD card.
 
@@ -230,8 +232,17 @@ On the web page:
   (coloured like Notepad++) or hex.
 - Name, Size, Created and Modified columns: click a header to sort by it,
   click again to reverse. Folders stay above files.
-- New folder makes a folder here; each row has Rename and Delete (deleting a
-  folder removes everything in it).
+- Click a file and its View, Checksum, Download, Rename and Delete buttons
+  slide out underneath it; click it again, or another file, and they slide
+  away. A folder opens when clicked; its **⋯** shows its Rename and Delete.
+  The page fits a phone screen too.
+- New folder makes a folder here; Delete on a folder removes everything in it.
+- **Checksum** on a file works out its SHA-256 checksum on the Switch, so you
+  can check a file on the SD card against its original without downloading
+  it. It takes as long as reading the file from the card, shows its progress
+  under Transfers, and Cancel transfers stops it. When it's done it shows the
+  checksum, ready to copy. Transfers never
+  work out checksums, so they are just as fast either way.
 - Tick items (the box in the bar ticks the whole folder) to Copy to…, Move
   to… or Delete several at once. Copy to… and Move to… pick the destination by
   clicking through folders, no typing.
@@ -246,6 +257,7 @@ python3 sw2xfer.py --host <switch-ip> ls /path
 python3 sw2xfer.py --host <switch-ip> mkdir /path/new
 python3 sw2xfer.py --host <switch-ip> rm -r /path/old
 python3 sw2xfer.py --host <switch-ip> mv /path/a /path/b
+python3 sw2xfer.py --host <switch-ip> checksum /path/file   # SHA-256, printed like sha256sum
 ```
 
 ## HTTP API
@@ -259,6 +271,7 @@ python3 sw2xfer.py --host <switch-ip> mv /path/a /path/b
 | `PUT /ul/<path>?offset=N` | write the body at offset N (no truncation); without `offset`, create or replace the file with the body |
 | `POST /api/mkdir?path=`, `/api/delete?path=[&recursive=1]`, `/api/rename?from=&to=` | rename/move never replaces |
 | `POST /api/copy?from=&to=` | background copy of a file or folder; progress at `GET /api/jobs` |
+| `POST /api/checksum?path=` | SHA-256 of a file, worked out in the background; `GET /api/jobs` gives progress and then `sha256` |
 | `GET /api/zip?dir=/x&names=a%0Ab` | prepares a zip of `dir/a` and `dir/b` (folders with everything in them); returns a token and the size |
 | `GET /zip/<token>/<name>.zip` | that zip, built by the Switch as it is sent (stored, Zip64 past 4 GB, one connection, no ranges) |
 | `POST /api/login` (header `X-SW2-Password`, URL-encoded) | returns a 12-hour token and sets the `sw2t` cookie |
