@@ -4,9 +4,9 @@ Multi-connection file transfer and file management server for the Switch 2
 (hbmenu under kaiHEN), with three ways in: a **web page** (nothing to install),
 a **command-line client** and **FTP**. It can also run as a **background
 plugin**, so transfers work from the moment the console starts, even while a
-game is running, without the app open. From 2.1.0 the plugin keeps itself up
-to date: open a new version of the app and it updates the plugin, with no
-need to restart kaiHEN.
+game is running, without the app open. It keeps itself up to date: from
+2.2.0 the app finds new releases on GitHub and updates itself, and from 2.1.0
+a new app updates the plugin, with no need to restart kaiHEN.
 
 One file can be read or written by many TCP connections at once, each moving a
 different byte range, which is much faster than a single stream.
@@ -48,7 +48,7 @@ pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and o
 
 | Button | Action |
 |---|---|
-| Plugin | Background plugin: install, update or uninstall it |
+| Updates | Update the app; install, update or uninstall the background plugin |
 | Password | Set, change or remove the password |
 | Cancel all | Cancel all transfers and copies (after a confirmation) |
 | Help | Help |
@@ -59,6 +59,17 @@ all, installing, updating when the update can't start at once, uninstalling), as
 first with two buttons: Cancel (the one chosen at first, also B) and the
 action.
 
+## Updates
+
+From 2.2.0 the app checks GitHub for a newer release each time it starts (in
+the background, so it never holds the app up). When there is one, it asks
+"SW2Transfer v… is available. Update now?". Choose **Update**, or **Not now**
+and it won't ask again until the app has been updated; **Updates** on the
+main screen still offers it any time. Updating downloads the release, checks it against the release's
+checksums and puts it in place when the app closes; choose **Restart now** to
+start the new version straight away. If anything goes wrong, the app you have
+stays as it is. The new app then updates the background plugin by itself.
+
 ## Background plugin
 
 The background plugin is SW2Transfer without the screen, running as a kaiHEN
@@ -66,7 +77,7 @@ plugin. kaiHEN starts it when the console starts, so the web page, the
 command line and FTP are always available: no need to open the app first,
 and transfers keep working while a game is running.
 
-- **Install it from the app:** choose **Plugin** to open the plugin panel, then
+- **Install it from the app:** choose **Updates** to open the Updates panel, then
   **Install plugin**, confirm, and restart kaiHEN (kaiHEN starts its plugins
   when it starts; with today's kaiHEN that means restarting the console, a
   coming kaiHEN can restart on its own). The plugin travels inside the app,
@@ -84,7 +95,7 @@ and transfers keep working while a game is running.
   restarting kaiHEN, and says "The background plugin has updated to v…".
   Nothing is cut off: if the plugin still has transfers in progress, the
   update waits until they finish (see "How updates start" below).
-- **Updating from a plugin older than 2.1.0:** the plugin panel offers the
+- **Updating from a plugin older than 2.1.0:** the Updates panel offers the
   update; confirm it, then restart kaiHEN once. After that, updates install
   by themselves.
 - **If it ever fails to start,** it's skipped the next time kaiHEN starts, so

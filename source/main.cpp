@@ -3,6 +3,7 @@
 // 6967; one file can be read or written by many connections at once.
 #include <switch.h>
 #include <algorithm>
+#include "updater.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -322,8 +323,9 @@ static std::vector<TouchBtn> g_btns, g_btnsPrev;  // this frame's; last frame's 
 // or the open panel's, or a confirmation's) and A presses the focused one. A
 // button is focused when its key is this (0: none drawn focused).
 static u64 g_focusCode = 0;
-// The "yes" button of a confirmation: a key no controller sends.
-static const u64 KEY_CONFIRM = 1ULL << 60;
+// The "yes" button of a confirmation, and the Updates panel's app buttons:
+// keys no controller sends.
+static const u64 KEY_CONFIRM = 1ULL << 60, KEY_APP_UPDATE = 1ULL << 59, KEY_APP_CHECK = 1ULL << 58;
 static float g_touchX = -1, g_touchY = -1;         // finger now, in UI units (-1: none)
 
 // Button layout: [pad] (badge with the key) [gap] label [pad]. gfx::text centres
@@ -417,7 +419,8 @@ static void drawHelp(const std::string& host, int port) {
     {1, B + "Cancel all (on the web page or here) or the cancel command stops every transfer and copy. Unfinished files are deleted."},
     {1, B + "Password: choose Password here to set, change or remove it. Browsers, FTP and the command line then ask for it."},
     {1, B + "FTP: use any FTP client (FileZilla, Cyberduck, WinSCP...) with server " + host + ", port 6700 and passive mode. If you set a password, use it here too; you don't need a user name."},
-    {1, B + "Background plugin (Plugin here): lets you transfer files from the moment your console starts, even while you play, without opening this app. It updates by itself when you open this app."},
+    {1, B + "Background plugin (in Updates here): lets you transfer files from the moment your console starts, even while you play, without opening this app. It updates by itself when you open this app."},
+    {1, B + "Updates: the app checks for a new version when it starts and offers it. Choose Updates here to update it, or the background plugin."},
     {1, B + "To leave this app, press +/B on the main screen."},
     {3, ""},
     {0, "Terminal (Mac, Windows or Linux, with Python 3)"},
@@ -525,6 +528,7 @@ struct PluginPanel {
   std::string version, sockets;  // of the running plugin
   std::string installedVersion;  // what the app recorded when it installed it ("" unknown)
   double uptime = 0;
+  updater::Status app;  // this app's own update (the top of the panel)
 };
 static void drawPluginPanel(const PluginPanel& st) {
   const bool live = st.paused && st.runningWrapper;  // the running plugin can start an update in place
@@ -536,8 +540,30 @@ static void drawPluginPanel(const PluginPanel& st) {
   gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, rgb(0x111317, 0.97f));
   gfx::rect(M - 16, 20, gfx::UI_W - 2 * (M - 16), gfx::UI_H - 40, rgb(0x1a1d23), 14, 1, rgb(0x2a2e36));
   float y = 44;
-  gfx::text("Background plugin", M + 8, y, 30, BLUE, gfx::BOLD);
-  y += 60;
+  gfx::text("Updates", M + 8, y, 30, BLUE, gfx::BOLD);
+  y += 56;
+  const auto TEXT = rgb(0xe8eaee);
+  // This app
+  gfx::text("SW2Transfer app", M + 8, y, 22, TEXT, gfx::BOLD);
+  y += 36;
+  {
+    const auto& a = st.app;
+    std::string line; gfx::Color c = MUTED;
+    char pct[16]; snprintf(pct, sizeof pct, "%d%%", (int)(a.progress * 100));
+    switch (a.state) {
+      case updater::IDLE: case updater::CHECKING: line = "Version " APP_VERSION ". Checking for updates\xE2\x80\xA6"; break;
+      case updater::UP_TO_DATE: line = "Version " APP_VERSION ". Up to date."; c = GREEN; break;
+      case updater::AVAILABLE: line = "Version " APP_VERSION ". Version " + a.latest + " is available."; c = ACCENT; break;
+      case updater::CHECK_FAILED: line = "Version " APP_VERSION ". Couldn't check for updates (" + a.error + ")."; break;
+      case updater::DOWNLOADING: line = "Downloading version " + a.latest + "\xE2\x80\xA6 " + pct; c = BLUE; break;
+      case updater::READY: line = "SW2Transfer has updated to v" + a.latest + ". Close and open the app to start using it."; c = GREEN; break;
+      case updater::DOWNLOAD_FAILED: line = "Couldn't update to version " + a.latest + " (" + a.error + "). Nothing was changed."; c = ACCENT; break;
+    }
+    gfx::text(gfx::ellipsize(line, WRAP, 20), X, y, 20, c);
+    y += 40;
+  }
+  gfx::text("Background plugin", M + 8, y, 22, TEXT, gfx::BOLD);
+  y += 36;
   const char* about[] = {
     "With the background plugin, you can transfer files from the moment your console starts, even while you play, "
     "without opening this app. It uses the same address and the same password as this app.",
@@ -592,18 +618,21 @@ static void drawPluginPanel(const PluginPanel& st) {
   }
   }
   y += 12;
-  struct A { const char* key; const char* what; bool show; };
+  struct A { const char* key; std::string what; bool show; };
+  const bool appCan = st.app.state == updater::AVAILABLE || st.app.state == updater::DOWNLOAD_FAILED;
   A acts[] = {  // a list the D-pad moves through: no keys shown but B on Close
+    {"", "Update SW2Transfer to v" + st.app.latest, appCan},
+    {"", "Check for app updates again", st.app.state == updater::CHECK_FAILED},
     {"", !st.installed ? "Install plugin" : !st.upToDate ? "Update plugin" : "Start using the update",
      st.waitKaihen.empty() && !autoUpdates && (!st.installed || !st.upToDate || (live && !st.restartFailed && st.updateWaiting))},
     {"", "Uninstall plugin", st.waitKaihen.empty() && (st.installed || st.running || st.paused)},
     {"B", "Close", true},
   };
-  // The keys the main loop acts on for each (A install/update/start, Y remove, B close).
-  const u64 codes[] = {HidNpadButton_A, HidNpadButton_Y, HidNpadButton_B};
+  // The keys the main loop acts on for each (app update, app check, A install/update/start, Y remove, B close).
+  const u64 codes[] = {KEY_APP_UPDATE, KEY_APP_CHECK, HidNpadButton_A, HidNpadButton_Y, HidNpadButton_B};
   float bw = 0;  // one width for all, a tidy list
   for (auto& a : acts) if (a.show) bw = std::max(bw, buttonWidth(a.key, a.what, 24));
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     auto& a = acts[i];
     if (!a.show) continue;
     touchButton(X, y, bw, 62, a.key, a.what, codes[i], 24);
@@ -662,8 +691,10 @@ static int askPassword(const char* header, const char* sub, std::string& out, st
   return 1;
 }
 
-int main(int, char**) {
+int main(int argc, char** argv) {
   romfsInit();
+  // This app's own file (for an update to replace on exit).
+  const std::string appPath = argc > 0 && argv[0] && strncmp(argv[0], "sdmc:/", 6) == 0 ? argv[0] : "sdmc:/switch/sw2transfer/sw2transfer.nro";
   mkdir(DATA_DIR, 0777);
   rotateLog("sdmc:/switch/sw2transfer/log.txt", "sdmc:/switch/sw2transfer/log-previous.txt");  // (the last run's, kept)
   setLogFile("sdmc:/switch/sw2transfer/log.txt");
@@ -702,6 +733,16 @@ int main(int, char**) {
     logf("start: asking for the background plugin");
     std::string b;
     int code = localHttp("GET", "/api/info", b, 1500);
+    // Just restarted after updating itself: the background plugin is still
+    // waking from the old app's session, so give it a few seconds to answer
+    // (then this app can hand over and update it).
+    bool afterUpdate = false;
+    for (int i = 1; i < argc; i++) if (argv[i] && strcmp(argv[i], "--after-update") == 0) afterUpdate = true;
+    for (int i = 0; afterUpdate && code == -1 && i < 20; i++) {
+      if (i == 0) logf("start: after an update, waiting for the background plugin");
+      svcSleepThread(250000000ULL);
+      code = localHttp("GET", "/api/info", b, 1500);
+    }
     pluginMode = code == 200 && b.find("\"background\":true") != std::string::npos;
     if (!pluginMode) logf("start: %s", code == -1 ? "no background plugin" : code == -2 ? "port 6967 open but not answering (a stuck plugin?)"
                                                     : ("port 6967 answered " + std::to_string(code) + ", not as the plugin").c_str());
@@ -736,6 +777,7 @@ int main(int, char**) {
     if (panel.upToDate) panel.installedVersion = g_buildLabel;
   };
   refreshPanel();
+  updater::checkAsync(3);  // on the poller thread, once the screen is up: never holds up the app
 
   // Stay awake while serving.
   appletSetAutoSleepDisabled(true);
@@ -747,6 +789,7 @@ int main(int, char**) {
   std::thread poller([&] {
     while (!pollQuit) {
       if (pluginMode) pollPlugin(view);
+      updater::work();  // the app update check and download, when asked for
       for (int i = 0; i < 5 && !pollQuit; i++) svcSleepThread(100000000ULL);
     }
   });
@@ -773,13 +816,16 @@ int main(int, char**) {
   bool showHelp = false;
   std::string toast; bool toastBad = false; double toastUntil = 0;  // short message after setting a password
   // An open confirmation (0 none): what it does when its yes is chosen.
-  enum { C_NONE, C_ADD, C_REMOVE, C_CANCEL_ALL };
+  enum { C_NONE, C_ADD, C_REMOVE, C_CANCEL_ALL, C_APP_PROMPT, C_APP_UPDATE, C_APP_READY };
+  bool appPromptAsked = false, appRestart = false, appReadyShown = false, quitNow = false;
+  updater::State appLastState = updater::IDLE;
   int confirmKind = C_NONE;
   std::string confirmText, confirmYes, confirmNo;
   // Where the focus is on each screen (0: the first button).
   u64 mainFocus = 0, panelFocus = 0, helpFocus = 0, confirmFocus = 0;
-  auto ask = [&](int kind, const std::string& text, const std::string& yes, const std::string& no = "Cancel") {
-    confirmKind = kind; confirmText = text; confirmYes = yes; confirmNo = no; confirmFocus = HidNpadButton_B;
+  // Cancel is chosen first, unless yesFirst (the startup update question).
+  auto ask = [&](int kind, const std::string& text, const std::string& yes, const std::string& no = "Cancel", bool yesFirst = false) {
+    confirmKind = kind; confirmText = text; confirmYes = yes; confirmNo = no; confirmFocus = yesFirst ? KEY_CONFIRM : HidNpadButton_B;
   };
   bool showPanel = false;
   bool autoUpdateTried = false;  // once per app session: see "on opening" below
@@ -862,15 +908,19 @@ int main(int, char**) {
       }
       refreshPanel();
     }
-    // Plugin opens the panel; inside it the focused action runs and B closes it
+    // Updates opens the panel; inside it the focused action runs and B closes it
     // (this press is used up, so opening never installs).
     bool confirmedAdd = false;  // the add or update was confirmed: the panel's A below does it
     if (confirmKind) {  // nothing else reacts while a confirmation is open
-      if (down & HidNpadButton_B) confirmKind = C_NONE;
-      else if (down & KEY_CONFIRM) {
+      if (down & HidNpadButton_B) {
+        if (confirmKind == C_APP_PROMPT) { updater::declinePrompt(); logf("update: not now (not asked again until the app changes)"); }
+        confirmKind = C_NONE;
+      } else if (down & KEY_CONFIRM) {
         int k = confirmKind;
         confirmKind = C_NONE;
-        if (k == C_ADD) confirmedAdd = true;
+        if (k == C_APP_PROMPT || k == C_APP_UPDATE) { logf("update: downloading"); updater::downloadAsync(); }
+        else if (k == C_APP_READY) { appRestart = true; quitNow = true; }
+        else if (k == C_ADD) confirmedAdd = true;
         else if (k == C_REMOVE) { pendingStop = 2; say("Uninstalling the background plugin\xE2\x80\xA6", false, 30); }
         else if (k == C_CANCEL_ALL) {
           if (pluginMode) { std::string b; localHttp("POST", "/api/cancel", b); }
@@ -879,10 +929,14 @@ int main(int, char**) {
       }
       down = confirmedAdd ? HidNpadButton_A : 0;
     }
+    if (quitNow) break;
     if ((down & HidNpadButton_A) && !showHelp && !showPanel) { showPanel = true; panelFocus = 0; refreshPanel(); down = 0; }
     if (showPanel) {  // the panel has the buttons
       if (down & HidNpadButton_B) showPanel = false;
       const bool live = pluginPaused && panel.runningWrapper && !panel.restartFailed;  // as drawPluginPanel offers it
+      if (down & KEY_APP_CHECK) updater::checkAsync();
+      if (down & KEY_APP_UPDATE)
+        ask(C_APP_UPDATE, "Update SW2Transfer to v" + panel.app.latest + "?", "Update", "Cancel", true);
       if (!panel.waitKaihen.empty()) down &= ~(u64)(HidNpadButton_A | HidNpadButton_Y);  // only Close until kaiHEN restarts
       // An add or update that can't start now (it waits for a kaiHEN restart) is confirmed first.
       const bool startsNowOrLater = live || (pluginMode && panel.runningWrapper && !panel.restartFailed);
@@ -995,6 +1049,28 @@ int main(int, char**) {
     { std::lock_guard<std::mutex> lk(view.mu);
       panel.updateWaiting = panel.installed && panel.upToDate && (viaPlugin || pluginPaused) && !view.version.empty() && view.version != g_buildLabel; }
     panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
+    panel.app = updater::status();
+    {  // this app's own update: ask once at startup, show the download, then offer a restart
+      const auto& a = panel.app;
+      if (a.state == updater::AVAILABLE && !appPromptAsked && !confirmKind && !showPanel && !showHelp) {
+        appPromptAsked = true;
+        if (!updater::promptDeclined())
+          ask(C_APP_PROMPT, "SW2Transfer v" + a.latest + " is available. Update now?", "Update", "Not now", true);
+      }
+      if (a.state == updater::DOWNLOADING) {
+        char m[80]; snprintf(m, sizeof m, "Downloading SW2Transfer v%s\xE2\x80\xA6 %d%%", a.latest.c_str(), (int)(a.progress * 100));
+        say(m, false, 2);
+      }
+      if (a.state != appLastState) {
+        if (a.state == updater::DOWNLOAD_FAILED) say("Couldn't update SW2Transfer: " + a.error + ". Nothing was changed.", true, 8);
+        if (a.state == updater::READY && !appReadyShown) {
+          appReadyShown = true;
+          toastUntil = 0; toast.clear();
+          ask(C_APP_READY, "SW2Transfer has updated to v" + a.latest + ". Restart the app to start using it?", "Restart now", "Later");
+        }
+        appLastState = a.state;
+      }
+    }
     // On opening the app, a plugin that can switch to an update by itself (the
     // wrapper) is updated to this app's build with no question: only once it
     // waits for this app (so none of its transfers are cut), once per session.
@@ -1231,7 +1307,7 @@ int main(int, char**) {
     {  // buttons under the log: press them, or tap them
       // (the keys are what the main loop acts on; only Exit's, + and B, are shown and work on their own)
       struct B { const char* key; const char* label; u64 code; } bs[] = {
-        {"", "Plugin", HidNpadButton_A}, {"", "Password", HidNpadButton_Minus}, {"", "Cancel all", HidNpadButton_X},
+        {"", "Updates", HidNpadButton_A}, {"", "Password", HidNpadButton_Minus}, {"", "Cancel all", HidNpadButton_X},
         {"", "Help", HidNpadButton_Y}, {"+/B", "Exit", HidNpadButton_Plus}};
       g_focusCode = showHelp || showPanel || confirmKind ? 0 : mainFocus;
       // the largest text (22 down to 16) at which the row fits the right column
@@ -1277,6 +1353,7 @@ int main(int, char**) {
 
   logf("exiting");
   pollQuit = true;
+  updater::cancel();
   poller.join();
   opsStop();
   if (serving) serverStop();
@@ -1286,6 +1363,13 @@ int main(int, char**) {
   gfx::shutdown();
   socketExit();
   nifmExit();
-  romfsExit();
+  romfsExit();  // closes this app's own file: an update can take its place now
+  if (updater::pending()) {
+    std::string e;
+    if (updater::applyPending(appPath, e)) {
+      logf("update: in place at %s", appPath.c_str());
+      if (appRestart && envHasNextLoad()) envSetNextLoad(appPath.c_str(), (appPath + " --after-update").c_str());
+    } else logf("update: not applied: %s", e.c_str());
+  }
   return 0;
 }
