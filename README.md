@@ -4,7 +4,9 @@ Multi-connection file transfer and file management server for the Switch 2
 (hbmenu under kaiHEN), with three ways in: a **web page** (nothing to install),
 a **command-line client** and **FTP**. It can also run as a **background
 plugin**, so transfers work from the moment the console starts, even while a
-game is running, without the app open.
+game is running, without the app open. From 2.1.0 the plugin keeps itself up
+to date: open a new version of the app and it updates the plugin, with no
+need to restart kaiHEN.
 
 One file can be read or written by many TCP connections at once, each moving a
 different byte range, which is much faster than a single stream.
@@ -107,10 +109,10 @@ command line and FTP are always available: no need to open the app first,
 and transfers keep working while a game is running.
 
 - **Install it from the app:** choose **Plugin** to open the plugin panel, then
-  **Install plugin**, confirm, and restart kaiHEN (kaiHEN starts its plugins when it starts; with
-  today's kaiHEN that means restarting the console, a coming kaiHEN can
-  restart on its own). The
-  plugin travels inside the app, so there is nothing else to download.
+  **Install plugin**, confirm, and restart kaiHEN (kaiHEN starts its plugins
+  when it starts; with today's kaiHEN that means restarting the console, a
+  coming kaiHEN can restart on its own). The plugin travels inside the app,
+  so there is nothing else to download.
 - **Same address, same password, same speed tricks:** web page, command line
   and FTP on the usual ports, with the multi-connection transfers, 4 files at
   once and Cancel all.
@@ -119,13 +121,17 @@ and transfers keep working while a game is running.
   (and a green "Background plugin running" pill), and Password, Cancel all and
   Help work as usual. The web page shows a **Background** badge, and
   `sw2xfer.py info` says so too.
-- **Updating:** a new app carries the matching plugin, and opening the app
-  updates the plugin by itself, without a console restart. The plugin cancels
-  nothing: if it still has transfers in progress, the update waits until they
-  finish and the app has taken over, then the plugin starts again with the new
-  version (see "How updates start" below). A plugin from before the wrapper
-  (see below) can't update itself: the plugin panel offers the update and asks
-  for one restart of kaiHEN. After that, updates install by themselves.
+- **Updates itself (from 2.1.0):** a new app carries the matching plugin.
+  Open the app and it updates a 2.1.0 or later plugin by itself, without
+  restarting kaiHEN, and says "The background plugin has updated to v…".
+  Nothing is cut off: if the plugin still has transfers in progress, the
+  update waits until they finish (see "How updates start" below).
+- **Updating from a plugin older than 2.1.0:** the plugin panel offers the
+  update; confirm it, then restart kaiHEN once. After that, updates install
+  by themselves.
+- **If it ever fails to start,** it's skipped the next time kaiHEN starts, so
+  the console still starts normally; installing or updating it from the app
+  turns it back on.
 - **Uninstall plugin** stops it and deletes it, after a confirmation. Any
   transfers going through it will be cancelled; from then on, keep SW2Transfer
   open to transfer files. To install it again, restart kaiHEN first.
