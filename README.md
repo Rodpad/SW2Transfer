@@ -11,50 +11,6 @@ need to restart kaiHEN.
 One file can be read or written by many TCP connections at once, each moving a
 different byte range, which is much faster than a single stream.
 
-## What's new in 2.1.0
-
-New since 2.0.2.
-
-**Background plugin**
-- **Updates without restarting.** The plugin now updates while the console
-  keeps running. Open the new app and it updates the plugin by itself, once
-  any transfers it's handling have finished. Coming from 2.0.2, restart
-  kaiHEN once after updating; after that, updates need no restart.
-- **Safer start.** If the plugin ever fails to start, it's skipped the next
-  time kaiHEN starts, so the console still starts normally. Updating it from
-  the app turns it back on.
-- **No more stopping on its own.** After heavy use, the plugin could stop by
-  itself with nothing in its log. It now keeps its memory for the whole time
-  it runs (tested for 25 hours of transfers).
-- **Simpler plugin panel.** It shows whether the plugin is running, and offers
-  Install plugin, Update plugin or Uninstall plugin. Anything that needs a
-  kaiHEN restart asks first and says so.
-
-**On the Switch**
-- **D-pad controls.** Move between the buttons with the D-pad or a stick and
-  press **A**. **+** or **B** exits, and **B** goes back from Help and the
-  plugin panel.
-- **Two-button confirmations** for Cancel all, uninstalling, and installing or
-  updating the plugin when that needs a restart, with Cancel chosen first.
-- **Clearer main screen.** An upload example for the terminal, where to get
-  `sw2xfer.py`, how to connect with FTP, and whether a password is set. Help
-  lists every `sw2xfer.py` command and option.
-
-**Web page**
-- **Downloads of any size as one zip.** Several items, or a folder, download
-  as one zip that the Switch builds as it sends it, with folders kept and no
-  size limit. `sw2xfer.py download --zip` does the same.
-- **View files** without downloading them: pictures, and text (coloured like
-  Notepad++) or hex.
-- **Drop files or folders anywhere on the page** to upload them into the
-  current folder.
-- **The logo takes you to the top of the SD card**, and a GitHub link sits at
-  the top right.
-- **Always at full speed.** The page always uses the fastest settings (8
-  connections, 2 MB pieces), so a setting saved by an older version can no
-  longer slow it down. `sw2xfer.py` can still change them with `-n` and
-  `--chunk`.
-
 ## Speed
 
 One 2 GB file:
@@ -82,8 +38,10 @@ connections at every size from 256 KB to 64 MB.
 
 Copy `sw2transfer.nro` to `sdmc:/switch/sw2transfer/` and launch it
 from hbmenu (or install it from BrewStore). The screen shows the web and FTP
-addresses, live speed, every file in flight (and whether it came by web page,
-command line or FTP) and a log. The console stays awake while the app is open.
+addresses, whether a password is set, an upload example for the terminal and
+where to get `sw2xfer.py`, live speed, every file in flight (and whether it
+came by web page, command line or FTP) and a log. Help lists every
+`sw2xfer.py` command and option. The console stays awake while the app is open.
 
 The buttons along the bottom are chosen with the D-pad (or a stick) and
 pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and on the main screen it exits too.
@@ -136,7 +94,9 @@ and transfers keep working while a game is running.
   transfers going through it will be cancelled; from then on, keep SW2Transfer
   open to transfer files. To install it again, restart kaiHEN first.
 - It uses somewhat less memory than the app (a 64 MB heap, half the app's
-  socket pool, 12 connections), so small files move a little slower.
+  socket pool, 12 connections), so small files move a little slower. It sets
+  aside all the memory it needs when it starts, so heavy use can't make it
+  stop.
 - Its log is `/switch/sw2transfer/plugin-log.txt` (readable once it stops),
   and the previous run's is kept as `plugin-log-previous.txt`, so it can still
   be read after a restart (the app keeps `log-previous.txt` the same way).
@@ -252,7 +212,11 @@ python3 sw2xfer.py --host <switch-ip> bench /path/test.bin --levels 1,4,8
 
 On the web page:
 
-- Click folders to open them; the path at the top jumps back up.
+- Click folders to open them; the path at the top jumps back up, and the
+  SW2Transfer logo goes to the top of the SD card. The GitHub link at the top
+  right opens this project's page.
+- **View** on a file shows it without downloading it: pictures, and text
+  (coloured like Notepad++) or hex.
 - Name, Size, Created and Modified columns: click a header to sort by it,
   click again to reverse. Folders stay above files.
 - New folder makes a folder here; each row has Rename and Delete (deleting a
