@@ -1066,7 +1066,7 @@ int main(int argc, char** argv) {
         if (a.state == updater::READY && !appReadyShown) {
           appReadyShown = true;
           toastUntil = 0; toast.clear();
-          ask(C_APP_READY, "SW2Transfer has updated to v" + a.latest + ". Restart the app to start using it?", "Restart now", "Later");
+          ask(C_APP_READY, "SW2Transfer has updated to v" + a.latest + ". Restart the app to start using it?", "Restart app", "Later");
         }
         appLastState = a.state;
       }

@@ -66,7 +66,7 @@ the background, so it never holds the app up). When there is one, it asks
 "SW2Transfer v… is available. Update now?". Choose **Update**, or **Not now**
 and it won't ask again until the app has been updated; **Updates** on the
 main screen still offers it any time. Updating downloads the release, checks it against the release's
-checksums and puts it in place when the app closes; choose **Restart now** to
+checksums and puts it in place when the app closes; choose **Restart app** to
 start the new version straight away. If anything goes wrong, the app you have
 stays as it is. The new app then updates the background plugin by itself.
 
