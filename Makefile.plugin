@@ -1,13 +1,19 @@
 #---------------------------------------------------------------------------------
-# SW2Transfer background plugin: a kaiHEN plugin (NSO) with the app's HTTP
-# server and no screen. Experimental, not released yet.
+# SW2Transfer background plugin, in two parts:
+#   sw2transfer-plugin.nso  the wrapper (plugin/wrapper_main.cpp): the kaiHEN
+#                           plugin that kaiHEN starts at boot. It loads, runs
+#                           and, when the app asks, reloads the core.
+#   sw2transfer-core.nro    the core (plugin/plugin_main.cpp): the app's HTTP
+#                           and FTP server with no screen.
 #
-#   make -f Makefile.plugin          builds sw2transfer-plugin.nso
+#   make -f Makefile.plugin          builds both
 #   make -f Makefile.plugin clean
 #
-# Install: copy sw2transfer-plugin.nso to /kaihen/plugins/sw2transfer.nso on the
-# SD card and restart the console. /kaihen/plugin-status.txt shows whether it
-# started; its log is /switch/sw2transfer/plugin-log.txt.
+# The app carries both and installs them from its plugin panel: the wrapper to
+# /kaihen/plugins/sw2transfer.nso, the core to
+# /switch/sw2transfer/plugin/sw2transfer-core.nro. /kaihen/plugin-status.txt
+# shows whether the wrapper started; the logs are
+# /switch/sw2transfer/plugin-wrapper-log.txt and plugin-log.txt.
 #---------------------------------------------------------------------------------
 ifeq ($(strip $(DEVKITPRO)),)
 $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/devkitpro")
@@ -16,6 +22,7 @@ endif
 include $(DEVKITPRO)/libounce/switch2_rules
 
 TARGET      := sw2transfer-plugin
+CORE        := sw2transfer-core
 BUILD       := build-plugin
 APP_VERSION := $(shell sed -n 's/^APP_VERSION[[:space:]]*:=[[:space:]]*//p' Makefile)
 
@@ -33,16 +40,18 @@ CXXFLAGS += -DSW2_SYSTEM_SOURCES
 endif
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(BUILD)/$(TARGET).map
 # libounce without mimalloc (see <kaihen/plugin.h>).
-LIBS     := -lkaihen_plugin -lounce_core
+LIBS     := -lounce_core
+WRAPPER_LIBS := -lkaihen_plugin -lounce_core
 LIBDIRS  := -L$(PORTLIBS_SWITCH2)/lib -L$(LIBNX)/lib
 
 SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp
 OFILES   := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/assets.o
+WRAPPER_OFILES := $(BUILD)/plugin/wrapper_main.o $(BUILD)/plugin/wrapper_entry.o
 ASSETS   := romfs/web/index.html romfs/web/favicon.png tools/sw2xfer.py
 
 .PHONY: all clean stamp
 all: stamp
-	@$(MAKE) --no-print-directory -f Makefile.plugin $(TARGET).nso
+	@$(MAKE) --no-print-directory -f Makefile.plugin $(TARGET).nso $(CORE).nro
 
 stamp:
 	@# Build stamp (git commit, "+" when there are uncommitted changes), rewritten only when it changes.
@@ -59,18 +68,31 @@ $(BUILD)/%.o: %.cpp Makefile.plugin
 	@echo $(notdir $<)
 	@$(CXX) -MMD -MP $(CXXFLAGS) -c $< -o $@
 
+$(BUILD)/%.o: %.S Makefile.plugin
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) -MMD -MP $(ARCH) -c $< -o $@
+
 $(BUILD)/assets.o: $(BUILD)/assets.cpp
 	@$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/$(TARGET).elf: $(OFILES)
+$(BUILD)/$(CORE).elf: $(OFILES)
 	@echo linking $(notdir $@)
 	@$(CXX) $(LDFLAGS) $(OFILES) $(LIBDIRS) $(LIBS) -o $@
+
+$(CORE).nro: $(BUILD)/$(CORE).elf
+	@elf2nro $< $@
+	@echo built ... $(notdir $@)
+
+$(BUILD)/$(TARGET).elf: $(WRAPPER_OFILES)
+	@echo linking $(notdir $@)
+	@$(CXX) $(LDFLAGS) $(WRAPPER_OFILES) $(LIBDIRS) $(WRAPPER_LIBS) -o $@
 
 $(TARGET).nso: $(BUILD)/$(TARGET).elf
 	@elf2nso $< $@
 	@echo built ... $(notdir $@)
 
 clean:
-	@rm -rf $(BUILD) $(TARGET).nso
+	@rm -rf $(BUILD) $(TARGET).nso $(CORE).nro
 
--include $(OFILES:.o=.d)
+-include $(OFILES:.o=.d) $(WRAPPER_OFILES:.o=.d)

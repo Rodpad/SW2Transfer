@@ -59,6 +59,11 @@ static std::mutex logMu;
 static std::deque<std::string> logLines;
 static FILE* logFile = nullptr;
 void setLogFile(const char* path) { std::lock_guard<std::mutex> lk(logMu); logFile = fopen(path, "a"); }
+// Closes the log file (lines still go to the in-memory log). The plugin core
+// MUST call this before it unmounts the SD card: a file left open is closed
+// by the C library at exit, after FS has gone, and in the plugin that halts
+// the console (see leave() in plugin/plugin_main.cpp).
+void closeLogFile() { std::lock_guard<std::mutex> lk(logMu); if (logFile) fclose(logFile); logFile = nullptr; }
 void rotateLog(const char* path, const char* prev) {
   remove(prev);
   if (rename(path, prev) != 0) remove(path);  // (no last log, or it can't be moved: start empty anyway)
@@ -731,8 +736,12 @@ static void netLoop(NetThread* t, int index) {
 }
 
 bool serverStart(const ServerConfig& cfg, ConnFactory http, std::string& err, ConnFactory ftp) {
-  PSTEP("start: opening port %d", cfg.httpPort);
+  // Logged once per run of failed tries, not on each: the plugin, paused,
+  // tries every second while the app holds the port.
+  static bool lastOpenFailed = false;
+  if (!lastOpenFailed) PSTEP("start: opening port %d", cfg.httpPort);
   int fHttp = listenOn(cfg.httpPort, err);
+  lastOpenFailed = fHttp < 0;
   if (fHttp < 0) { err = "HTTP port " + std::to_string(cfg.httpPort) + ": " + err; return false; }
   PSTEP("start: listening");
   vfs::logHook = [](const char* s) { logf("%s", s); };

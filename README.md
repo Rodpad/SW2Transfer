@@ -9,6 +9,50 @@ game is running, without the app open.
 One file can be read or written by many TCP connections at once, each moving a
 different byte range, which is much faster than a single stream.
 
+## What's new in 2.1.0
+
+New since 2.0.2.
+
+**Background plugin**
+- **Updates without restarting.** The plugin now updates while the console
+  keeps running. Open the new app and it updates the plugin by itself, once
+  any transfers it's handling have finished. Coming from 2.0.2, restart
+  kaiHEN once after updating; after that, updates need no restart.
+- **Safer start.** If the plugin ever fails to start, it's skipped the next
+  time kaiHEN starts, so the console still starts normally. Updating it from
+  the app turns it back on.
+- **No more stopping on its own.** After heavy use, the plugin could stop by
+  itself with nothing in its log. It now keeps its memory for the whole time
+  it runs (tested for 25 hours of transfers).
+- **Simpler plugin panel.** It shows whether the plugin is running, and offers
+  Install plugin, Update plugin or Uninstall plugin. Anything that needs a
+  kaiHEN restart asks first and says so.
+
+**On the Switch**
+- **D-pad controls.** Move between the buttons with the D-pad or a stick and
+  press **A**. **+** or **B** exits, and **B** goes back from Help and the
+  plugin panel.
+- **Two-button confirmations** for Cancel all, uninstalling, and installing or
+  updating the plugin when that needs a restart, with Cancel chosen first.
+- **Clearer main screen.** An upload example for the terminal, where to get
+  `sw2xfer.py`, how to connect with FTP, and whether a password is set. Help
+  lists every `sw2xfer.py` command and option.
+
+**Web page**
+- **Downloads of any size as one zip.** Several items, or a folder, download
+  as one zip that the Switch builds as it sends it, with folders kept and no
+  size limit. `sw2xfer.py download --zip` does the same.
+- **View files** without downloading them: pictures, and text (coloured like
+  Notepad++) or hex.
+- **Drop files or folders anywhere on the page** to upload them into the
+  current folder.
+- **The logo takes you to the top of the SD card**, and a GitHub link sits at
+  the top right.
+- **Always at full speed.** The page always uses the fastest settings (8
+  connections, 2 MB pieces), so a setting saved by an older version can no
+  longer slow it down. `sw2xfer.py` can still change them with `-n` and
+  `--chunk`.
+
 ## Speed
 
 One 2 GB file:
@@ -39,15 +83,21 @@ from hbmenu (or install it from BrewStore). The screen shows the web and FTP
 addresses, live speed, every file in flight (and whether it came by web page,
 command line or FTP) and a log. The console stays awake while the app is open.
 
+The buttons along the bottom are chosen with the D-pad (or a stick) and
+pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and on the main screen it exits too.
+
 | Button | Action |
 |---|---|
-| A | Background plugin: install, update, stop or uninstall it |
-| − | Set, change or remove the password |
-| X (twice) | Cancel all transfers and copies |
-| Y | Help |
-| + | Exit |
+| Plugin | Background plugin: install, update or uninstall it |
+| Password | Set, change or remove the password |
+| Cancel all | Cancel all transfers and copies (after a confirmation) |
+| Help | Help |
+| Exit (+/B) | Exit |
 
-Every button is also on screen and can be tapped.
+Anything that can't be undone, or that waits for a kaiHEN restart (Cancel
+all, installing, updating when the update can't start at once, uninstalling), asks
+first with two buttons: Cancel (the one chosen at first, also B) and the
+action.
 
 ## Background plugin
 
@@ -56,8 +106,10 @@ plugin. kaiHEN starts it when the console starts, so the web page, the
 command line and FTP are always available: no need to open the app first,
 and transfers keep working while a game is running.
 
-- **Install it from the app:** press **A** to open the plugin panel, then **A**
-  again, and restart the console (kaiHEN starts plugins only at startup). The
+- **Install it from the app:** choose **Plugin** to open the plugin panel, then
+  **Install plugin**, confirm, and restart kaiHEN (kaiHEN starts its plugins when it starts; with
+  today's kaiHEN that means restarting the console, a coming kaiHEN can
+  restart on its own). The
   plugin travels inside the app, so there is nothing else to download.
 - **Same address, same password, same speed tricks:** web page, command line
   and FTP on the usual ports, with the multi-connection transfers, 4 files at
@@ -67,12 +119,16 @@ and transfers keep working while a game is running.
   (and a green "Background plugin running" pill), and Password, Cancel all and
   Help work as usual. The web page shows a **Background** badge, and
   `sw2xfer.py info` says so too.
-- **Updating:** a new app carries the matching plugin. The plugin panel shows
-  the installed version and, when the app has a newer one, "An updated plugin
-  is available": press **A**, then restart.
-- **Stop** (X in the panel) stops it until the console restarts; **Uninstall**
-  (Y) stops it and deletes it. Both cancel transfers going through it; from
-  then on, SW2Transfer must be open to transfer files.
+- **Updating:** a new app carries the matching plugin, and opening the app
+  updates the plugin by itself, without a console restart. The plugin cancels
+  nothing: if it still has transfers in progress, the update waits until they
+  finish and the app has taken over, then the plugin starts again with the new
+  version (see "How updates start" below). A plugin from before the wrapper
+  (see below) can't update itself: the plugin panel offers the update and asks
+  for one restart of kaiHEN. After that, updates install by themselves.
+- **Uninstall plugin** stops it and deletes it, after a confirmation. Any
+  transfers going through it will be cancelled; from then on, keep SW2Transfer
+  open to transfer files. To install it again, restart kaiHEN first.
 - It uses somewhat less memory than the app (a 64 MB heap, half the app's
   socket pool, 12 connections), so small files move a little slower.
 - Its log is `/switch/sw2transfer/plugin-log.txt` (readable once it stops),
@@ -86,13 +142,34 @@ and transfers keep working while a game is running.
   console ever fails to start with it, delete `/kaihen/plugins/sw2transfer.nso`
   from the SD card.
 
+### How updates start
+
+The plugin is two files. kaiHEN starts a small **wrapper**
+(`/kaihen/plugins/sw2transfer.nso`) at boot, which loads the **core**
+(`/switch/sw2transfer/plugin/sw2transfer-core.nro`, the server) into its own
+process and runs it, the way kaiHEN's homebrew loader runs an NRO (RO maps
+it). To start an update, the app replaces the core file, leaves a restart
+request (`/switch/sw2transfer/plugin-restart`) and stops the core; the
+wrapper then unloads it and loads the new one. kaiHEN does not need to do
+anything, so this works on every kaiHEN release with RO. Only a new wrapper
+needs a restart of kaiHEN, which should be rare. The wrapper's
+own log is `/switch/sw2transfer/plugin-wrapper-log.txt` (the previous boot's
+is kept as `plugin-wrapper-log-previous.txt`).
+
+If a run of the core ever takes the console down, the wrapper does not load it
+again at the next boot (`/switch/sw2transfer/plugin-guard` stays behind), so
+the console starts normally; installing the plugin from the app tries again.
+The core must close every open file before it lets go of the SD card: see the
+CRITICAL note above `leave()` in `plugin/plugin_main.cpp`.
+
 ## FTP
 
-Any FTP client (FileZilla, Cyberduck, WinSCP, lftp...) can connect to the
-Switch on port **6700**, passive mode, from the app or the background plugin
-(kaiHEN's own ftpd plugin keeps port 5000). Without a password any user name
-and password are accepted; with one, use the SW2Transfer password with any
-user name. FTP sends it unencrypted, unlike the web page's sign-in.
+Use any FTP client (FileZilla, Cyberduck, WinSCP, lftp...) to connect to the
+Switch on port **6700**, in passive mode. It works with the app open or the
+background plugin running (kaiHEN's own ftpd plugin keeps port 5000). If you
+haven't set a password, any user name and password will work. If you have,
+use the same password; you don't need a user name. FTP sends the password
+unencrypted, unlike the web page's sign-in.
 
 FTP uses the same file layer as the web page, so clients that move several
 files at once (FileZilla) or one file in parts (`lftp -e "pget -n 8 ..."`, or
@@ -106,8 +183,9 @@ stops FTP transfers too.
 on your network can read, change or delete files on the SD card while the app
 is open.
 
-To turn it on, press − on the Switch and type a password on the on-screen
-keyboard (twice, to confirm). To remove it, press − again and leave it blank.
+To turn it on, choose **Password** on the Switch and type a password on the
+on-screen keyboard (twice, to confirm). To remove it, choose Password again
+and leave it blank.
 With a password set:
 
 - the web page asks for it and keeps you signed in on that browser for
@@ -138,19 +216,20 @@ everything with examples).
   size limit; it uses one connection, and an interrupted zip starts again from
   the beginning. Browser downloads of a single file are put together in
   memory: a file over 3.5 GB uses one connection instead.
-- Connections (default 8) and chunk size (default 2 MB) were the fastest
-  combination in tests. Up to 4 files upload at once, one connection each
+- 8 connections and 2 MB chunks were the fastest combination in tests, so
+  the web page always uses them (with `sw2xfer.py`, `-n` and `--chunk` can
+  still change them). Up to 4 files upload at once, one connection each
   (files up to one chunk in one request), so folders of many small files are
   quick too; a big file on its own gets every connection.
 - A file that is already there is found when its turn comes (a big queue is
   not checked up front). You are asked once: Overwrite all, Skip all or Cancel
   transfer, which stops that upload and removes the files it had started. On
   the command line, `--overwrite-existing` or `--skip-existing` decide ahead of time.
-- Cancel all (web page), X twice (Switch) or `sw2xfer.py cancel` stops every
+- Cancel all (web page or Switch, where it asks first) or `sw2xfer.py cancel` stops every
   transfer and copy, from any device; unfinished uploads and copies are
   deleted from the SD card.
 
-Command line (Python 3; download it from `http://<switch-ip>:6967/sw2xfer.py`):
+Command line (Python 3). Download sw2xfer.py from `http://<switch-ip>:6967/sw2xfer.py` or from this repository (`tools/sw2xfer.py`, https://github.com/rodpad/SW2Transfer).
 
 ```sh
 python3 sw2xfer.py --host <switch-ip> upload /SourceFileOrFolder /DestinationPath

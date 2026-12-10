@@ -2,6 +2,7 @@
 // (hbmenu under kaiHEN). HTTP (web page + sw2xfer client) on
 // 6967; one file can be read or written by many connections at once.
 #include <switch.h>
+#include <algorithm>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -84,9 +85,26 @@ static std::string human(double n) {
 // shows the plugin's activity (polled from 127.0.0.1:6967/api/status), passes
 // on Password, Cancel all and Stop, and asks again when they have finished.
 // The panel (A) installs, updates, stops and removes it.
+//
+// The plugin is two files: a small wrapper, the kaiHEN plugin that kaiHEN
+// starts at boot, and the core, the server, which the wrapper loads and runs
+// (plugin/wrapper_main.cpp). To start an updated core without a console
+// restart, the app asks for a restart (PLUGIN_RESTART_FILE) and stops the
+// core: the wrapper then loads the core file again. A new wrapper, or a
+// plugin from before the wrapper, still takes a console restart.
 static const char* PLUGIN_DIR = "sdmc:/kaihen/plugins";
-static const char* PLUGIN_PATH = "sdmc:/kaihen/plugins/sw2transfer.nso";
+static const char* PLUGIN_PATH = "sdmc:/kaihen/plugins/sw2transfer.nso";  // the wrapper
 static const char* PLUGIN_BUNDLED = "romfs:/plugin/sw2transfer.nso";
+static const char* CORE_DIR = "sdmc:/switch/sw2transfer/plugin";
+static const char* CORE_PATH = "sdmc:/switch/sw2transfer/plugin/sw2transfer-core.nro";
+static const char* CORE_BUNDLED = "romfs:/plugin/sw2transfer-core.nro";
+static const char* PLUGIN_RESTART_FILE = "sdmc:/switch/sw2transfer/plugin-restart";
+// The running core writes its build here, and that the wrapper runs it.
+static const char* PLUGIN_RUNNING_FILE = "sdmc:/switch/sw2transfer/plugin-running.txt";
+// The wrapper's boot guard: there when a run of the core did not get going
+// (or stop) cleanly, and then the wrapper does not load it at boot. A new
+// install clears it, to try again.
+static const char* PLUGIN_GUARD_FILE = "sdmc:/switch/sw2transfer/plugin-guard";
 // Which build the app installed (the plugin file itself is compressed, so its
 // version cannot simply be read from it).
 static const char* PLUGIN_RECORD = "sdmc:/switch/sw2transfer/plugin-installed.txt";
@@ -209,21 +227,38 @@ static std::string readWhole(const char* p) {
   std::stringstream ss; ss << f.rdbuf();
   return ss.str();
 }
-// Copies the plugin carried by this app into /kaihen/plugins (new name first,
-// then swapped in, so a half-written plugin is never there).
-static bool installPlugin(const std::string& bytes, std::string& err) {
-  if (bytes.empty()) { err = "this app has no plugin inside"; return false; }
-  mkdir("sdmc:/kaihen", 0777);
-  mkdir(PLUGIN_DIR, 0777);
-  std::string tmp = std::string(PLUGIN_PATH) + ".new";
+// Writes a file under a new name first, then swaps it in, so a half-written
+// one is never there.
+static bool writeAtomic(const char* path, const std::string& bytes) {
+  std::string tmp = std::string(path) + ".new";
   FILE* f = fopen(tmp.c_str(), "wb");
-  if (!f) { err = "cannot write to /kaihen/plugins"; return false; }
+  if (!f) return false;
   bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
   ok = fclose(f) == 0 && ok;
-  if (ok) { remove(PLUGIN_PATH); ok = rename(tmp.c_str(), PLUGIN_PATH) == 0; }
-  if (!ok) { remove(tmp.c_str()); err = "writing the plugin failed"; return false; }
+  if (ok) { remove(path); ok = rename(tmp.c_str(), path) == 0; }
+  if (!ok) remove(tmp.c_str());
+  return ok;
+}
+// Copies the plugin carried by this app to the SD card: the core first, then
+// the wrapper (only when it changed: a running wrapper keeps the one it
+// started with until the console restarts).
+static bool installPlugin(const std::string& wrapper, const std::string& core, std::string& err) {
+  if (wrapper.empty() || core.empty()) { err = "this app has no plugin inside"; return false; }
+  mkdir(CORE_DIR, 0777);
+  if (!writeAtomic(CORE_PATH, core)) { err = "writing the plugin failed (/switch/sw2transfer/plugin)"; return false; }
+  mkdir("sdmc:/kaihen", 0777);
+  mkdir(PLUGIN_DIR, 0777);
+  if (readWhole(PLUGIN_PATH) != wrapper && !writeAtomic(PLUGIN_PATH, wrapper)) { err = "writing the plugin failed (/kaihen/plugins)"; return false; }
   if (FILE* r = fopen(PLUGIN_RECORD, "w")) { fputs(g_buildLabel, r); fclose(r); }  // the bundled plugin is this app's build
+  remove(PLUGIN_GUARD_FILE);
   return true;
+}
+// What the running core wrote: its build, and whether the wrapper runs it.
+static void readRunning(std::string& label, bool& wrapper) {
+  std::string s = readWhole(PLUGIN_RUNNING_FILE);
+  size_t nl = s.find('\n');
+  label = s.substr(0, nl);
+  wrapper = nl != std::string::npos && s.find("wrapper", nl) != std::string::npos;
 }
 // Asks the plugin to let this app serve while it is open, and waits until it
 // has let go of the port. 1: done; 0: it has transfers in progress (ask again
@@ -283,14 +318,26 @@ static std::string ago(double sec) {
 // key handling below serves buttons and touch alike.
 struct TouchBtn { float x, y, w, h; u64 key; };
 static std::vector<TouchBtn> g_btns, g_btnsPrev;  // this frame's; last frame's (what a tap hits)
+// The D-pad moves a focus over the buttons that can be pressed (the main row,
+// or the open panel's, or a confirmation's) and A presses the focused one. A
+// button is focused when its key is this (0: none drawn focused).
+static u64 g_focusCode = 0;
+// The "yes" button of a confirmation: a key no controller sends.
+static const u64 KEY_CONFIRM = 1ULL << 60;
 static float g_touchX = -1, g_touchY = -1;         // finger now, in UI units (-1: none)
 
 // Button layout: [pad] (badge with the key) [gap] label [pad]. gfx::text centres
 // its text in a line box 1.25 x size tall, so that is what gets centred.
 static const float BTN_PAD = 18, BTN_GAP = 12;
 static float badgeSize(float size) { return roundf(size * 1.25f * UI_SCALE) / UI_SCALE; }
+// A badge is round for one key; a longer key ("+/B") gets a pill as wide as its text.
+static float badgeWidth(const std::string& key, float size) {
+  float d = badgeSize(size);
+  if (key.size() <= 1) return d;
+  return roundf(std::max(d, gfx::textWidth(key, size * 0.8f, gfx::BOLD) + d * 0.7f) * UI_SCALE) / UI_SCALE;
+}
 static float buttonWidth(const std::string& key, const std::string& label, float size) {
-  return BTN_PAD + (key.empty() ? 0 : badgeSize(size) + BTN_GAP) + gfx::textWidth(label, size) + BTN_PAD;
+  return BTN_PAD + (key.empty() ? 0 : badgeWidth(key, size) + BTN_GAP) + gfx::textWidth(label, size) + BTN_PAD;
 }
 // Draws a button (round badge with the key, then the label) and registers it.
 static void touchButton(float x, float y, float w, float h, const std::string& key, const std::string& label, u64 code, float size = 17,
@@ -303,18 +350,20 @@ static void touchButton(float x, float y, float w, float h, const std::string& k
   float x2 = snap(x + w), y2 = snap(y + h);
   x = snap(x); y = snap(y); w = x2 - x; h = y2 - y;
   bool pressed = g_touchX >= x && g_touchX < x + w && g_touchY >= y && g_touchY < y + h;
-  const float b = 2 / UI_SCALE;  // 2 screen pixels
-  gfx::rect(x, y, w, h, pressed ? rgb(0x4fa3ff) : rgb(0x3a3f4a), 12);
-  gfx::rect(x + b, y + b, w - 2 * b, h - 2 * b, pressed ? rgb(0x2f3440) : rgb(0x1a1d23), 12 - b);
+  bool focused = g_focusCode != 0 && code == g_focusCode;
+  const float b = (focused ? 4 : 2) / UI_SCALE;  // 2 screen pixels; a thicker blue outline when focused
+  gfx::rect(x, y, w, h, pressed || focused ? rgb(0x4fa3ff) : rgb(0x3a3f4a), 12);
+  gfx::rect(x + b, y + b, w - 2 * b, h - 2 * b, pressed || focused ? rgb(0x2f3440) : rgb(0x1a1d23), 12 - b);
   float cx = x + BTN_PAD;
   if (centred) cx = snap(x + (w - (buttonWidth(key, label, size) - 2 * BTN_PAD)) / 2);  // badge and label in the middle
   if (!key.empty()) {
     float d = badgeSize(size), by = snap(y + (h - d) / 2), ks = size * 0.8f;
+    const float rb = 2 / UI_SCALE, bw = badgeWidth(key, size);  // the badge ring stays thin when the button is focused
     // a blue ring (drawn filled, like the outline) with the key in blue
-    gfx::rect(cx, by, d, d, rgb(0x4fa3ff), d / 2);
-    gfx::rect(cx + b, by + b, d - 2 * b, d - 2 * b, pressed ? rgb(0x2f3440) : rgb(0x1a1d23), d / 2 - b);
-    gfx::textCenter(key, cx + d / 2, by + d / 2, ks, rgb(0x4fa3ff), gfx::BOLD);
-    cx += d + BTN_GAP;
+    gfx::rect(cx, by, bw, d, rgb(0x4fa3ff), d / 2);
+    gfx::rect(cx + rb, by + rb, bw - 2 * rb, d - 2 * rb, pressed || focused ? rgb(0x2f3440) : rgb(0x1a1d23), d / 2 - rb);
+    gfx::textCenter(key, cx + bw / 2, by + d / 2, ks, rgb(0x4fa3ff), gfx::BOLD);
+    cx += bw + BTN_GAP;
   }
   gfx::textMid(label, cx, y + h / 2, size, rgb(0xe8eaee));
   g_btns.push_back({x, y, w, h, code});
@@ -358,61 +407,131 @@ static void drawHelp(const std::string& host, int port) {
   gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, rgb(0x111317, 0.97f));
   gfx::rect(M - 16, 20, gfx::UI_W - 2 * (M - 16), gfx::UI_H - 40, rgb(0x1a1d23), 14, 1, rgb(0x2a2e36));
   std::string url = "http://" + host + ":" + std::to_string(port);
-  struct L { int kind; std::string s; };  // 0 heading, 1 text, 2 code, 3 gap, 4 table row "what\tcommand"
-  const std::string B = "\xE2\x80\xA2  ", DOT = "   \xC2\xB7   ";
+  struct L { int kind; std::string s; };  // 0 heading, 1 text, 2 code, 3 gap
+  const std::string B = "\xE2\x80\xA2  ";
   std::vector<L> lines = {
     {0, "Web browser (no install)"},
-    {1, B + "On a computer or phone on the same network, open  " + url + "  (the fastest way, with the command line below)"},
+    {1, B + "On a computer or phone on the same network, open " + url + " (the fastest way, with the command line below)"},
     {1, B + "Click a folder to open it; uploads go into the folder you are in. Upload files, Upload folder, or drag them onto the page."},
     {1, B + "Click a file to tick it. Download saves one file as itself; anything more comes as one zip. View shows a file without downloading it."},
-    {1, B + "Cancel all (web page), X twice (here) or the cancel command stops every transfer and copy; unfinished ones are deleted."},
-    {1, B + "Password: press \xE2\x80\x93 to set, change or remove it. Browsers, FTP and the command line then ask for it."},
-    {1, B + "FTP: any FTP client (FileZilla, Cyberduck, WinSCP...), server " + host + ", port 6700, passive mode. Slower: one connection per file."},
-    {1, B + "Background plugin (A): keeps transfers available from startup, also during games, while this app is closed. Paused while this app is open."},
+    {1, B + "Cancel all (on the web page or here) or the cancel command stops every transfer and copy. Unfinished files are deleted."},
+    {1, B + "Password: choose Password here to set, change or remove it. Browsers, FTP and the command line then ask for it."},
+    {1, B + "FTP: use any FTP client (FileZilla, Cyberduck, WinSCP...) with server " + host + ", port 6700 and passive mode. If you set a password, use it here too; you don't need a user name."},
+    {1, B + "Background plugin (Plugin here): lets you transfer files from the moment your console starts, even while you play, without opening this app. It updates by itself when you open this app."},
+    {1, B + "To leave this app, press +/B on the main screen."},
     {3, ""},
-    {0, "Command line (Mac, Windows, Linux with Python 3)"},
-    {1, "Get sw2xfer.py from  " + url + "/sw2xfer.py  (or Help on the web page). Start every command with:"},
+    {0, "Terminal (Mac, Windows or Linux, with Python 3)"},
+    {1, "Download sw2xfer.py from " + url + "/sw2xfer.py or https://github.com/rodpad/SW2Transfer, then start every command with this."},
     {2, "python3 sw2xfer.py --host " + host},
-    {3, ""},
-    {4, "Upload to the Switch\tupload /SourceFileOrFolder /DestinationPath"},
-    {4, "Download from the Switch\tdownload /SourceFileOrFolder /DestinationPath"},
-    {4, "Several items (the last path is the destination)\tupload game.iso MyFolder /roms/ps2"},
-    {4, "List, new folder, delete, move\tls /path" + DOT + "mkdir /path/new" + DOT + "rm -r /path/old" + DOT + "mv /path/a /path/b"},
-    {4, "Stop every transfer\tcancel"},
-    {4, "Files already there (otherwise you are asked)\t--overwrite-existing   or   --skip-existing"},
-    {4, "Speed test (the test file is deleted after)\tbench /path/test.bin"},
+    {1, "Then add one command and its paths, for example upload /SourceFileOrFolder /DestinationPath. With several sources, the last path is where they go."},
   };
   float y = 44;
   gfx::text("Help", M + 8, y, 30, TITLE, gfx::BOLD);
   y += 56;
-  const float X = M + 24, COL = X + 470, WIDTH = gfx::UI_W - 2 * M - 30;
+  const float X = M + 24, WIDTH = gfx::UI_W - 2 * M - 30;
   for (auto& l : lines) {
-    if (l.kind == 0) { gfx::text(l.s, M + 8, y, 22, TEXT, gfx::BOLD); y += 38; }
-    else if (l.kind == 1) { gfx::text(gfx::ellipsize(l.s, WIDTH, 17), X, y, 17, MUTED); y += 30; }
-    else if (l.kind == 2) { gfx::text(l.s, X, y, 18, CODE, gfx::MONO); y += 30; }
-    else if (l.kind == 4) {
-      size_t tab = l.s.find('\t');
-      gfx::text(l.s.substr(0, tab), X, y, 17, TEXT);
-      gfx::text(gfx::ellipsize(l.s.substr(tab + 1), M + 24 + WIDTH - COL, 17, gfx::MONO), COL, y, 17, CODE, gfx::MONO);
-      y += 30;
-    } else y += 12;
+    if (l.kind == 0) { gfx::text(l.s, M + 8, y, 22, TEXT, gfx::BOLD); y += 34; }
+    else if (l.kind == 1) { gfx::text(gfx::ellipsize(l.s, WIDTH, 17), X, y, 17, MUTED); y += 28; }
+    else if (l.kind == 2) { gfx::text(l.s, X, y, 18, CODE, gfx::MONO); y += 28; }
+    else y += 10;
+  }
+  // Every command (left) and option (right) of sw2xfer.py, with what it does.
+  struct Item { const char* name; const char* what; };
+  const Item cmds[] = {
+    {"upload", "Send files or folders to the Switch."},
+    {"download", "Copy files or folders from the Switch to your computer."},
+    {"ls", "List what's in a folder on the Switch."},
+    {"mkdir", "Make a new folder on the Switch."},
+    {"rm", "Delete a file. Add -r to delete a folder."},
+    {"mv", "Move or rename a file or folder."},
+    {"cancel", "Stop every transfer and copy, from any device."},
+    {"info", "Show the Switch's name, version and free space."},
+    {"logout", "Forget the password saved on this computer."},
+    {"bench", "Test how fast transfers are on your network."},
+  };
+  const Item opts[] = {
+    {"--host <switch-ip>", "The Switch's address, shown on its screen. Always needed."},
+    {"--port 6967", "Use this if the Switch uses a different web port."},
+    {"-n, --connections 8", "Choose how many connections to use at once."},
+    {"--chunk 2M", "Choose how big each piece of a large file is."},
+    {"--overwrite-existing", "Replace files that are already there, without asking."},
+    {"--skip-existing", "Keep files that are already there, without asking."},
+    {"--zip", "With download, get everything as one zip file."},
+    {"-r, --recursive", "With rm, delete a folder and everything in it."},
+    {"--size 256M", "With bench, choose the size of the test file."},
+    {"--levels 1,4,8", "With bench, choose which connection counts to test."},
+  };
+  const float half = (WIDTH - 32) / 2, OX = X + half + 32, ROW = 22;
+  y += 4;
+  gfx::text("Commands (you need one)", X, y, 17, TEXT, gfx::BOLD);
+  gfx::text("Options (you only need --host)", OX, y, 17, TEXT, gfx::BOLD);
+  y += 28;
+  for (int i = 0; i < 10; i++) {
+    gfx::text(cmds[i].name, X, y + i * ROW, 16, CODE, gfx::MONO);
+    gfx::text(gfx::ellipsize(cmds[i].what, half - 110, 16), X + 110, y + i * ROW, 16, MUTED);
+    gfx::text(opts[i].name, OX, y + i * ROW, 16, CODE, gfx::MONO);
+    gfx::text(gfx::ellipsize(opts[i].what, half - 220, 16), OX + 220, y + i * ROW, 16, MUTED);
   }
   float bw = buttonWidth("B", "Close", 24);
   touchButton(gfx::UI_W - M - bw, gfx::UI_H - 96, bw, 62, "B", "Close", HidNpadButton_B, 24);
 }
 
-// Background plugin panel (A on the main screen).
+// A confirmation over everything: the question, then what it means, and two
+// buttons (no, the focus at first, then yes). B is no too.
+static void drawConfirm(const std::string& text, const std::string& yes, const std::string& no) {
+  using gfx::rgb;
+  const auto TEXT = rgb(0xe8eaee), MUTED = rgb(0xc4c9d2);
+  std::string first = text, rest;
+  size_t q = text.find("? ");
+  if (q != std::string::npos) { first = text.substr(0, q + 1); rest = text.substr(q + 2); }
+  const float W = 900, PX = (gfx::UI_W - W) / 2, WRAP = W - 80;
+  std::vector<std::string> lines;  // the rest, word-wrapped
+  { std::string line, word;
+    for (const char* p = rest.c_str();; p++) {
+      if (*p && *p != ' ') { word += *p; continue; }
+      std::string next = line.empty() ? word : line + " " + word;
+      if (!line.empty() && gfx::textWidth(next, 20) > WRAP) { lines.push_back(line); line = word; }
+      else line = next;
+      word.clear();
+      if (!*p) break;
+    }
+    if (!line.empty()) lines.push_back(line); }
+  const float H = 40 + 40 + lines.size() * 32 + 30 + 62 + 36, PY = (gfx::UI_H - H) / 2;
+  gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, rgb(0x000000, 0.6f));
+  gfx::rect(PX, PY, W, H, rgb(0x1a1d23), 16, 1, rgb(0x4fa3ff));
+  float y = PY + 36;
+  gfx::text(gfx::ellipsize(first, WRAP, 24, gfx::BOLD), PX + 40, y, 24, TEXT, gfx::BOLD);
+  y += 44;
+  for (auto& l : lines) { gfx::text(l, PX + 40, y, 20, MUTED); y += 32; }
+  y += 30;
+  float bn = buttonWidth("B", no, 22), by = buttonWidth("", yes, 22), bw = std::max(bn, by);
+  float x = PX + W - 40 - 2 * bw - 16;
+  touchButton(x, y, bw, 62, "B", no, HidNpadButton_B, 22, true);
+  touchButton(x + bw + 16, y, bw, 62, "", yes, KEY_CONFIRM, 22, true);
+}
+
+// Background plugin panel (Plugin on the main screen).
 struct PluginPanel {
   bool running = false, installed = false, upToDate = false, stoppedHere = false;
   bool paused = false;  // running, but waiting while this app serves
-  bool updateWaiting = false;  // running an older build than the one on the SD card: a console restart starts it
+  bool updateWaiting = false;  // running an older build than the one on the SD card
+  bool runningWrapper = false;  // the running plugin is the wrapper: it can start an update without a console restart
+  bool restartFailed = false;   // a restart in place failed: only a console restart starts it now
+  // Set once the user has picked something that only a kaiHEN restart moves
+  // on from (Remove, an Add or Update that starts at the next restart, or a
+  // restart in place that failed): the panel then shows this and only Close,
+  // for the rest of this app session.
+  std::string waitKaihen;
   std::string version, sockets;  // of the running plugin
   std::string installedVersion;  // what the app recorded when it installed it ("" unknown)
-  double uptime = 0, stopAsk = 0, removeAsk = 0;
+  double uptime = 0;
 };
 static void drawPluginPanel(const PluginPanel& st) {
+  const bool live = st.paused && st.runningWrapper;  // the running plugin can start an update in place
+  // A plugin with the wrapper updates by itself when this app opens (see "on opening").
+  const bool autoUpdates = st.installed && st.runningWrapper && !st.restartFailed && (st.running || st.paused);
   using gfx::rgb;
-  const auto TEXT = rgb(0xe8eaee), MUTED = rgb(0x9aa1ad), ACCENT = rgb(0xff3b4f), GREEN = rgb(0x5bd17a), BLUE = rgb(0x4fa3ff);
+  const auto MUTED = rgb(0x9aa1ad), ACCENT = rgb(0xff3b4f), GREEN = rgb(0x5bd17a), BLUE = rgb(0x4fa3ff);
   const float M = 40, X = M + 24, WRAP = gfx::UI_W - 2 * M - 60;
   gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, rgb(0x111317, 0.97f));
   gfx::rect(M - 16, 20, gfx::UI_W - 2 * (M - 16), gfx::UI_H - 40, rgb(0x1a1d23), 14, 1, rgb(0x2a2e36));
@@ -420,32 +539,30 @@ static void drawPluginPanel(const PluginPanel& st) {
   gfx::text("Background plugin", M + 8, y, 30, BLUE, gfx::BOLD);
   y += 60;
   const char* about[] = {
-    "The background plugin keeps your transfers available from the moment the console starts, even during games, "
-    "without this app open. It uses the same address and the same password as this app.",
-    "While this app is open, the plugin is paused and this app takes over. "
-    "The plugin resumes once this app closes.",
+    "With the background plugin, you can transfer files from the moment your console starts, even while you play, "
+    "without opening this app. It uses the same address and the same password as this app.",
   };
-  for (auto para : about) {  // word-wrapped to the panel
+  auto wrapped = [&](const std::string& para, gfx::Color c) {  // word-wrapped to the panel
     std::string line, word;
-    auto flush = [&]() { gfx::text(line, X, y, 20, MUTED); y += 32; line.clear(); };
-    for (const char* c = para;; c++) {
-      if (*c && *c != ' ') { word += *c; continue; }
+    auto flush = [&]() { gfx::text(line, X, y, 20, c); y += 32; line.clear(); };
+    for (const char* p = para.c_str();; p++) {
+      if (*p && *p != ' ') { word += *p; continue; }
       std::string next = line.empty() ? word : line + " " + word;
       if (!line.empty() && gfx::textWidth(next, 20) > WRAP) { flush(); line = word; }
       else line = next;
       word.clear();
-      if (!*c) break;
+      if (!*p) break;
     }
     if (!line.empty()) flush();
-    y += 10;
-  }
+  };
+  for (auto para : about) { wrapped(para, MUTED); y += 10; }
   y += 20;
   std::string state; gfx::Color col = MUTED;
-  if (st.running) { state = "Running"; col = GREEN; }
-  else if (st.paused) { state = "Online and paused: it will resume once this app closes"; col = GREEN; }
-  else if (st.installed && st.stoppedHere) { state = "Stopped until the console restarts"; col = ACCENT; }
-  else if (st.installed) { state = "Not running: it starts when the console restarts"; col = BLUE; }
-  else state = "Not added to this console";
+  // Only whether it runs: while this app is open the plugin waits for it, and that is still running.
+  if (st.running || st.paused) { state = "Running"; col = GREEN; }
+  else if (st.installed && st.stoppedHere) { state = "Not running. It will start when you restart kaiHEN."; col = ACCENT; }
+  else if (st.installed) { state = "Not running. It will start when you restart kaiHEN."; col = BLUE; }
+  else state = "Not installed";
   gfx::text(state, X, y, 26, col, gfx::BOLD);
   y += 42;
   if (st.running) {
@@ -453,42 +570,44 @@ static void drawPluginPanel(const PluginPanel& st) {
                     (st.sockets.empty() ? "" : "  \xC2\xB7  sockets: " + st.sockets);
     gfx::text(gfx::ellipsize(d, WRAP, 20), X, y, 20, MUTED); y += 32;
   } else if (st.installed) {
-    gfx::text("Version: " + (st.installedVersion.empty() ? std::string("unknown (added by an older SW2Transfer)") : st.installedVersion), X, y, 20, MUTED); y += 32;
+    gfx::text("Version: " + (st.installedVersion.empty() ? std::string("unknown (installed by an older SW2Transfer)") : st.installedVersion), X, y, 20, MUTED); y += 32;
   }
-  if (st.installed && !st.upToDate) {
-    gfx::text(std::string("An update is available: ") + g_buildLabel + ". Press A to update the plugin.", X, y, 20, ACCENT); y += 32;
+  if (!st.waitKaihen.empty()) {  // nothing to choose until kaiHEN restarts: say what happens then
+    wrapped(st.waitKaihen, BLUE);
+  } else {
+  if (st.restartFailed) {
+    wrapped("The plugin didn't start again. Restart kaiHEN to start it.", ACCENT);
+  }
+  if (autoUpdates && (!st.upToDate || st.updateWaiting)) {
+    wrapped(std::string("An update is ready (") + g_buildLabel + "). It will install by itself once your transfers have finished.", BLUE);
+  } else if (st.installed && !st.upToDate) {
+    wrapped(std::string("An update is available (") + g_buildLabel + "). Choose Update plugin below to install it.", ACCENT);
   } else if (st.updateWaiting) {
-    gfx::text(std::string("An update is ready: ") + g_buildLabel + ". Restart the console to start using it.", X, y, 20, ACCENT); y += 32;
+    wrapped(std::string("An update is ready (") + g_buildLabel + (live && !st.restartFailed ? "). Choose Start using the update below."
+              : st.running && st.runningWrapper ? "). You can start using it here once your transfers have finished."
+              : (st.running || st.paused) && !st.runningWrapper && !st.restartFailed
+                  // From a plugin from before the wrapper: it can't switch to the update itself, once.
+                  ? "). Restart kaiHEN once to start using it. After that, you'll be able to update from here without restarting."
+                  : "). Restart kaiHEN to start using it."), ACCENT);
+  }
   }
   y += 12;
   struct A { const char* key; const char* what; bool show; };
-  A acts[] = {
-    {"A", !st.installed ? "Add the background plugin (it starts when the console restarts)" : "Update the background plugin",
-     !st.installed || !st.upToDate},
-    {"X", "Stop it until the console restarts (until then, transfers need this app open)", st.running || st.paused},
-    {"Y", "Remove it (transfers then need this app open)", st.installed || st.running || st.paused},
+  A acts[] = {  // a list the D-pad moves through: no keys shown but B on Close
+    {"", !st.installed ? "Install plugin" : !st.upToDate ? "Update plugin" : "Start using the update",
+     st.waitKaihen.empty() && !autoUpdates && (!st.installed || !st.upToDate || (live && !st.restartFailed && st.updateWaiting))},
+    {"", "Uninstall plugin", st.waitKaihen.empty() && (st.installed || st.running || st.paused)},
     {"B", "Close", true},
   };
-  const u64 codes[] = {HidNpadButton_A, HidNpadButton_X, HidNpadButton_Y, HidNpadButton_B};
+  // The keys the main loop acts on for each (A install/update/start, Y remove, B close).
+  const u64 codes[] = {HidNpadButton_A, HidNpadButton_Y, HidNpadButton_B};
   float bw = 0;  // one width for all, a tidy list
   for (auto& a : acts) if (a.show) bw = std::max(bw, buttonWidth(a.key, a.what, 24));
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     auto& a = acts[i];
     if (!a.show) continue;
     touchButton(X, y, bw, 62, a.key, a.what, codes[i], 24);
     y += 70;
-  }
-  const char* ask = nullptr;
-  if (st.stopAsk > 0) ask = "Press X again to stop the background plugin until the console restarts. Transfers in progress are cancelled, and until the restart SW2Transfer must be open to transfer files.";
-  if (st.removeAsk > 0) ask = "Press Y again to remove the background plugin. Transfers in progress are cancelled, and from then on SW2Transfer must be open to transfer files.";
-  if (ask) {  // two lines: what to press, then what it means
-    std::string all = ask, first = all, rest;
-    size_t dot = all.find(". ");
-    if (dot != std::string::npos) { first = all.substr(0, dot + 1); rest = all.substr(dot + 2); }
-    float ay = gfx::UI_H - 170, aw = gfx::UI_W - 2 * M;
-    gfx::rect(M, ay, aw, 92, ACCENT, 14);
-    gfx::text(gfx::ellipsize(first, aw - 40, 20, gfx::BOLD), M + 20, ay + 16, 20, TEXT, gfx::BOLD);
-    gfx::text(gfx::ellipsize(rest, aw - 40, 18), M + 20, ay + 52, 18, TEXT);
   }
 }
 
@@ -604,11 +723,15 @@ int main(int, char**) {
   if (pluginMode) { logf("the background plugin is running: showing its activity"); pollPlugin(view); }
   else if (!serving) startServer();
   double lastPauseAsk = nowSec();
-  const std::string bundledPlugin = readWhole(PLUGIN_BUNDLED);
+  const std::string bundledPlugin = readWhole(PLUGIN_BUNDLED), bundledCore = readWhole(CORE_BUNDLED);
   PluginPanel panel;
   auto refreshPanel = [&]() {
     panel.installed = fileExists(PLUGIN_PATH);
-    panel.upToDate = panel.installed && readWhole(PLUGIN_PATH) == bundledPlugin;
+    panel.upToDate = panel.installed && readWhole(PLUGIN_PATH) == bundledPlugin && readWhole(CORE_PATH) == bundledCore;
+    std::string label;
+    readRunning(label, panel.runningWrapper);
+    panel.runningWrapper = panel.runningWrapper && (pluginMode || pluginPaused);
+    if (panel.runningWrapper && !label.empty()) { std::lock_guard<std::mutex> lk(view.mu); view.version = label; }
     panel.installedVersion = panel.installed ? readWhole(PLUGIN_RECORD) : "";
     if (panel.upToDate) panel.installedVersion = g_buildLabel;
   };
@@ -649,15 +772,41 @@ int main(int, char**) {
 
   bool showHelp = false;
   std::string toast; bool toastBad = false; double toastUntil = 0;  // short message after setting a password
-  double cancelAsk = 0;  // X pressed once at this time: press again within 3 s to cancel all
+  // An open confirmation (0 none): what it does when its yes is chosen.
+  enum { C_NONE, C_ADD, C_REMOVE, C_CANCEL_ALL };
+  int confirmKind = C_NONE;
+  std::string confirmText, confirmYes, confirmNo;
+  // Where the focus is on each screen (0: the first button).
+  u64 mainFocus = 0, panelFocus = 0, helpFocus = 0, confirmFocus = 0;
+  auto ask = [&](int kind, const std::string& text, const std::string& yes, const std::string& no = "Cancel") {
+    confirmKind = kind; confirmText = text; confirmYes = yes; confirmNo = no; confirmFocus = HidNpadButton_B;
+  };
   bool showPanel = false;
+  bool autoUpdateTried = false;  // once per app session: see "on opening" below
   int pendingStop = 0;     // 1 stop, 2 stop and uninstall: done on the frame after "Stopping..." is shown
+  bool pendingRestart = false;  // have the wrapper start the core file again, the same way
   int lastMode = -1;       // 1 showing the plugin, 0 serving here (to reset the speed sample on a change)
   auto say = [&](const std::string& msg, bool bad, double secs = 5) { toast = msg; toastBad = bad; toastUntil = nowSec() + secs; };
   while (appletMainLoop()) {
     padUpdate(&pad);
     g_btnsPrev.swap(g_btns); g_btns.clear();
-    u64 down = padGetButtonsDown(&pad) | touch.poll();
+    // Only + (exit) and B (back) act straight from the controller; the rest
+    // goes through the focused button: the D-pad (or a stick) moves the focus
+    // and A presses it. A tap presses the button tapped.
+    u64 padDown = padGetButtonsDown(&pad);
+    u64 down = (padDown & (HidNpadButton_Plus | HidNpadButton_B)) | touch.poll();
+    {
+      u64& focus = confirmKind ? confirmFocus : showPanel ? panelFocus : showHelp ? helpFocus : mainFocus;
+      int n = (int)g_btnsPrev.size(), at = -1;
+      for (int i = 0; i < n; i++) if (g_btnsPrev[i].key == focus) at = i;
+      if (at < 0 && n > 0) { at = 0; focus = g_btnsPrev[0].key; }
+      if (at >= 0) {
+        if (padDown & (HidNpadButton_AnyLeft | HidNpadButton_AnyUp)) at = std::max(0, at - 1);
+        if (padDown & (HidNpadButton_AnyRight | HidNpadButton_AnyDown)) at = std::min(n - 1, at + 1);
+        focus = g_btnsPrev[at].key;
+        if (padDown & HidNpadButton_A) down |= focus;
+      }
+    }
     if (down & HidNpadButton_Plus) break;
     if (pendingStop) {  // stop (and maybe remove) the plugin; serve from here after
       bool del = pendingStop == 2;
@@ -672,46 +821,114 @@ int main(int, char**) {
         if (ok) { pluginPaused = false; panel.stoppedHere = true; logf("background plugin stopped from the Switch"); }
       }
       if (ok && del && remove(PLUGIN_PATH) != 0 && fileExists(PLUGIN_PATH)) { ok = false; e = "could not delete it"; }
-      if (ok && del) remove(PLUGIN_RECORD);
+      if (ok && del) { remove(PLUGIN_RECORD); remove(CORE_PATH); remove(PLUGIN_RUNNING_FILE); remove(PLUGIN_GUARD_FILE); }
       if (ok && del) { panel.stoppedHere = false; logf("background plugin removed"); }
       refreshPanel();
-      if (!ok) say(std::string(del ? "Could not remove the plugin: " : "Could not stop the plugin: ") + e, true, 6);
-      else if (del) say("Background plugin removed. Keep SW2Transfer open to transfer files.", false, 7);
-      else say("Background plugin stopped until the console restarts. Keep SW2Transfer open to transfer files.", false, 7);
+      if (ok) panel.waitKaihen = del ? "Uninstalled. You'll need to restart kaiHEN before you can install it again."
+                                     : "Stopped. It will start again when you restart kaiHEN.";
+      if (!ok) say(std::string(del ? "Couldn't uninstall the plugin: " : "Couldn't stop the plugin: ") + e, true, 6);
+      else if (del) say("Background plugin uninstalled. To transfer files, keep SW2Transfer open.", false, 7);
+      else say("Background plugin stopped. To transfer files, keep SW2Transfer open.", false, 7);
     }
-    // A opens the panel; inside it A installs or updates and B closes it (this
-    // press is used up, so opening never installs).
-    if ((down & HidNpadButton_A) && !showHelp && !showPanel) { showPanel = true; panel.stopAsk = panel.removeAsk = 0; refreshPanel(); down = 0; }
+    if (pendingRestart) {  // the core stops (it cleans up), and the wrapper loads the core file again
+      pendingRestart = false;
+      std::string e;
+      remove(PLUGIN_RUNNING_FILE);  // the new core writes it again
+      bool ok = writeAtomic(PLUGIN_RESTART_FILE, "restart\n");
+      if (!ok) e = "cannot write the request";
+      if (ok) ok = stopPausedPlugin(e);  // (only while paused: see the panel's A)
+      bool back = false;
+      if (ok) {
+        for (int i = 0; i < 150 && !back; i++) {  // up to 15 s
+          svcSleepThread(100000000ULL);
+          back = fileExists(PLUGIN_RUNNING_FILE);
+        }
+      }
+      std::string label; bool wrapper = false;
+      readRunning(label, wrapper);
+      if (back) {
+        logf("background plugin restarted in place: %s", label.c_str());
+        { std::lock_guard<std::mutex> lk(view.mu); view.version = label; view.refused = 0; }
+        say(label == g_buildLabel ? "The background plugin has updated to v" APP_VERSION "."
+                                  : "The background plugin is running, but not the latest version. Restart kaiHEN.", label != g_buildLabel, 7);
+      } else {
+        remove(PLUGIN_RESTART_FILE);
+        pluginPaused = false;
+        panel.stoppedHere = true;
+        panel.restartFailed = true;
+        panel.waitKaihen = "The plugin didn't start again. It will start when you restart kaiHEN.";
+        logf("background plugin restart in place failed: %s", ok ? "it did not start again in 15 s" : e.c_str());
+        say("The background plugin didn't start again (" + (ok ? std::string("no answer in 15 seconds") : e) + "). Restart kaiHEN to start it.", true, 8);
+      }
+      refreshPanel();
+    }
+    // Plugin opens the panel; inside it the focused action runs and B closes it
+    // (this press is used up, so opening never installs).
+    bool confirmedAdd = false;  // the add or update was confirmed: the panel's A below does it
+    if (confirmKind) {  // nothing else reacts while a confirmation is open
+      if (down & HidNpadButton_B) confirmKind = C_NONE;
+      else if (down & KEY_CONFIRM) {
+        int k = confirmKind;
+        confirmKind = C_NONE;
+        if (k == C_ADD) confirmedAdd = true;
+        else if (k == C_REMOVE) { pendingStop = 2; say("Uninstalling the background plugin\xE2\x80\xA6", false, 30); }
+        else if (k == C_CANCEL_ALL) {
+          if (pluginMode) { std::string b; localHttp("POST", "/api/cancel", b); }
+          else cancelAll("Switch");
+        }
+      }
+      down = confirmedAdd ? HidNpadButton_A : 0;
+    }
+    if ((down & HidNpadButton_A) && !showHelp && !showPanel) { showPanel = true; panelFocus = 0; refreshPanel(); down = 0; }
     if (showPanel) {  // the panel has the buttons
-      double now = nowSec();
-      if (down & HidNpadButton_B) { showPanel = false; panel.stopAsk = panel.removeAsk = 0; }
+      if (down & HidNpadButton_B) showPanel = false;
+      const bool live = pluginPaused && panel.runningWrapper && !panel.restartFailed;  // as drawPluginPanel offers it
+      if (!panel.waitKaihen.empty()) down &= ~(u64)(HidNpadButton_A | HidNpadButton_Y);  // only Close until kaiHEN restarts
+      // An add or update that can't start now (it waits for a kaiHEN restart) is confirmed first.
+      const bool startsNowOrLater = live || (pluginMode && panel.runningWrapper && !panel.restartFailed);
+      if ((down & HidNpadButton_A) && (!panel.installed || !panel.upToDate) && !startsNowOrLater && !confirmedAdd) {
+        if (!panel.installed) ask(C_ADD, "Install the background plugin? It will start the next time you restart kaiHEN.", "Install plugin");
+        else if ((pluginMode || pluginPaused) && !panel.runningWrapper && !panel.restartFailed)
+          ask(C_ADD, "Update the background plugin? You'll need to restart kaiHEN once to start using the update. After that, you'll be able to update from here without restarting.", "Update plugin");
+        else ask(C_ADD, "Update the background plugin? The update will start the next time you restart kaiHEN.", "Update plugin");
+        down &= ~(u64)HidNpadButton_A;
+      }
       if ((down & HidNpadButton_A) && (!panel.installed || !panel.upToDate)) {
         std::string e;
         bool was = panel.installed, running = pluginMode || pluginPaused;
-        if (installPlugin(bundledPlugin, e)) {
+        if (installPlugin(bundledPlugin, bundledCore, e)) {
           logf(was ? "background plugin updated" : "background plugin added");
-          say(was ? (running ? "Background plugin updated: restart the console to start using the update" : "Background plugin updated: it starts when the console restarts")
-                  : "Background plugin added: it starts when the console restarts", false, 7);
-        } else say(std::string(was ? "Could not update the plugin: " : "Could not add the plugin: ") + e, true, 6);
+          if (live) { pendingRestart = true; say("Updating the background plugin\xE2\x80\xA6", false, 30); }
+          else if (pluginMode && panel.runningWrapper && !panel.restartFailed)
+            say("Background plugin updated. You can start using it here once your transfers have finished.", false, 8);
+          else {
+            panel.waitKaihen = !was ? "Installed. It will start the next time you restart kaiHEN."
+                             : running && !panel.runningWrapper && !panel.restartFailed
+                                 // From a plugin from before the wrapper: one restart, then updates start from here.
+                                 ? "Updated. Restart kaiHEN once to start using the update. After that, you'll be able to update from here without restarting."
+                                 : "Updated. The update will start the next time you restart kaiHEN.";
+            say(was ? (running ? (panel.runningWrapper || panel.restartFailed
+                                         ? "Background plugin updated. Restart kaiHEN to start using it."
+                                         // From a plugin from before the wrapper: one restart, then updates start from here.
+                                         : "Background plugin updated. Restart kaiHEN once to start using it.")
+                                  : "Background plugin updated. It will start when you restart kaiHEN.")
+                       : "Background plugin installed. It will start when you restart kaiHEN.", false, 7);
+          }
+        } else say(std::string(was ? "Couldn't update the plugin: " : "Couldn't install the plugin: ") + e, true, 6);
         refreshPanel();
+      } else if ((down & HidNpadButton_A) && live && panel.updateWaiting) {
+        pendingRestart = true;
+        say("Starting the update\xE2\x80\xA6", false, 30);
       }
-      if ((down & HidNpadButton_X) && (pluginMode || pluginPaused)) {
-        if (panel.stopAsk > 0 && now - panel.stopAsk < 4) { panel.stopAsk = 0; pendingStop = 1; say("Stopping the background plugin\xE2\x80\xA6", false, 30); }
-        else { panel.stopAsk = now; panel.removeAsk = 0; }
-      }
-      if ((down & HidNpadButton_Y) && (panel.installed || pluginMode || pluginPaused)) {
-        if (panel.removeAsk > 0 && now - panel.removeAsk < 4) { panel.removeAsk = 0; pendingStop = 2; say("Removing the background plugin\xE2\x80\xA6", false, 30); }
-        else { panel.removeAsk = now; panel.stopAsk = 0; }
-      }
-      if (panel.stopAsk > 0 && now - panel.stopAsk >= 4) panel.stopAsk = 0;
-      if (panel.removeAsk > 0 && now - panel.removeAsk >= 4) panel.removeAsk = 0;
+      if ((down & HidNpadButton_Y) && (panel.installed || pluginMode || pluginPaused))
+        ask(C_REMOVE, "Uninstall the background plugin? Any transfers in progress will be cancelled, and you'll need to restart kaiHEN before you can install it again.", "Uninstall plugin");
       down = 0;
     }
     if (pluginMode && pauseAnswer == 0 && nowSec() - lastPauseAsk > 3) {  // its transfers may have finished
       lastPauseAsk = nowSec();
       bool idle;
       { std::lock_guard<std::mutex> lk(view.mu); idle = view.ok && view.active.empty(); }
-      if (idle && takeOver()) say("SW2Transfer app has taken over from the background plugin", false, 6);
+      if (idle) takeOver();  // quietly: whether the app or the plugin serves is not the user's concern
     }
     if (pluginMode) {  // the plugin went away (stopped elsewhere, or failed): serve from here
       int refused;
@@ -720,7 +937,7 @@ int main(int, char**) {
         pluginMode = false;
         logf("the background plugin stopped answering");
         startServer();
-        say(serving ? "The background plugin stopped: this app handles transfers now" : "The background plugin stopped", !serving, 6);
+        say(serving ? "The background plugin stopped running. You can still transfer files while this app is open." : "The background plugin stopped running", !serving, 6);
       }
     }
     if ((down & HidNpadButton_Minus) && !showHelp) {
@@ -729,7 +946,7 @@ int main(int, char**) {
       std::string pw, again, kerr;
       int r = askPassword(had ? "Change the password" : "Set a password",
                           had ? "Leave blank to remove the password." : "Browsers and the command line will ask for it.", pw, kerr);
-      if (r < 0) { toast = "Cannot set a password: " + kerr; toastBad = true; }
+      if (r < 0) { toast = "Couldn't set a password: " + kerr; toastBad = true; }
       else if (r > 0 && pw.empty()) {
         if (had) {
           bool ok = auth::setPassword(""); toast = ok ? "Password removed" : "Could not save the setting"; toastBad = !ok;
@@ -743,20 +960,16 @@ int main(int, char**) {
           toast = ok ? "Password set" : "Could not save the password"; toastBad = !ok;
           if (ok) logf("password set");
           if (ok && pluginMode) { std::string b; localHttp("POST", "/api/reload", b); }
-        } else if (r2 > 0) { toast = "The passwords did not match; nothing changed"; toastBad = true; }
+        } else if (r2 > 0) { toast = "The passwords didn't match, so nothing changed"; toastBad = true; }
       }
       if (!toast.empty()) toastUntil = nowSec() + 4;
     }
     if (down & HidNpadButton_Y) showHelp = !showHelp;
-    if (down & HidNpadButton_B) { showHelp = false; cancelAsk = 0; }
-    if ((down & HidNpadButton_X) && !showHelp) {
-      if (cancelAsk > 0 && nowSec() - cancelAsk < 3.0) {
-        if (pluginMode) { std::string b; localHttp("POST", "/api/cancel", b); }
-        else cancelAll("Switch");
-        cancelAsk = 0;
-      }
-      else cancelAsk = nowSec();
-    }
+    // B on the main screen exits like +; over Help (or a panel or prompt, handled above) it goes back.
+    if ((down & HidNpadButton_B) && !showHelp && !showPanel && !confirmKind) break;
+    if (down & HidNpadButton_B) showHelp = false;
+    if ((down & HidNpadButton_X) && !showHelp)
+      ask(C_CANCEL_ALL, "Cancel all transfers? Every transfer and copy will stop, and unfinished files will be deleted.", "Cancel all", "Keep them");
     double t = nowSec();
     // What to show: the plugin's numbers, or this app's own server.
     std::vector<TransferRef> active;
@@ -782,6 +995,27 @@ int main(int, char**) {
     { std::lock_guard<std::mutex> lk(view.mu);
       panel.updateWaiting = panel.installed && panel.upToDate && (viaPlugin || pluginPaused) && !view.version.empty() && view.version != g_buildLabel; }
     panel.version = plVersion; panel.sockets = plSockets; panel.uptime = plUptime;
+    // On opening the app, a plugin that can switch to an update by itself (the
+    // wrapper) is updated to this app's build with no question: only once it
+    // waits for this app (so none of its transfers are cut), once per session.
+    // An older plugin, or one the user uninstalled, is left to the panel.
+    if (!autoUpdateTried && pluginPaused && panel.runningWrapper && !panel.restartFailed && panel.installed &&
+        !pendingRestart && !pendingStop && !confirmKind) {
+      autoUpdateTried = true;
+      if (!panel.upToDate || panel.updateWaiting) {
+        std::string e;
+        bool ok = panel.upToDate || installPlugin(bundledPlugin, bundledCore, e);
+        if (ok) {
+          logf("background plugin: updating it on opening");
+          pendingRestart = true;
+          say("Updating the background plugin\xE2\x80\xA6", false, 30);
+        } else {
+          logf("background plugin: could not update it on opening: %s", e.c_str());
+          say("Couldn't update the background plugin: " + e, true, 6);
+        }
+        refreshPanel();
+      }
+    }
     if (t - lastSample >= 0.5) {
       if (!viaPlugin) for (auto& x : active) {  // the plugin's rows come with their speed
         int64_t b = x->bytes;
@@ -832,33 +1066,33 @@ int main(int, char**) {
       gfx::rect(px + 18, 22 + 19 - 4, 8, 8, pc, 4);
       gfx::textMid(pill, px + 18 + 8 + 10, 22 + 19, 18, pc, gfx::BOLD);
     } else if (pluginPaused) {
-      const char* note = "Background plugin is online and paused. It will resume once this app closes.";
+      const char* note = "Background plugin running";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     } else if (panel.installed) {
-      const char* note = panel.stoppedHere ? "Background plugin stopped until the console restarts" : "Background plugin not running: it starts when the console restarts";
+      const char* note = "Background plugin not running. It will start when you restart kaiHEN.";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     }
 
     // How to connect: two cards. The addresses use the current IP.
     std::string host = ip.empty() ? "<switch-ip>" : ip;
     float y = 84;
+    const float GAP = 16;  // between every two panels, across and down
     const float CW = W - 2 * M;
     {  // how to connect (left half) and who can (right half)
-      const float h = 128, half = (CW - 16) / 2, rx = M + half + 16;
+      const float h = 112, half = (CW - GAP) / 2, rx = M + half + GAP;
       bool locked = auth::enabled();
       gfx::rect(M, y, half, h, PANEL, 14, 1, LINE);
-      gfx::rect(M, y, 6, h, DOWN, 3);
       struct Row { const char* label; std::string value; bool ok; } rows[2] = {
         {"Transfer by web browser:", "http://" + host + ":" + std::to_string(cfg.httpPort), true},
         {"Transfer by FTP:", ftpPort ? "ftp://" + host + ":" + std::to_string(ftpPort)
-                                     : std::string(viaPlugin ? "update the plugin (A) for FTP" : "off: port 6700 is in use"), ftpPort != 0}};
+                                     : std::string(viaPlugin ? "Update the plugin to use FTP" : "Off: port 6700 is in use"), ftpPort != 0}};
       float lw = gfx::textWidth(rows[0].label, 18, gfx::BOLD) + 16;  // values line up after the longer label
       for (int i = 0; i < 2; i++) {
-        float cy = y + (i == 0 ? 40 : 90), vx = M + 28 + lw;
+        float cy = y + (i == 0 ? 36 : 76), vx = M + 28 + lw;
         gfx::textMid(rows[i].label, M + 28, cy, 18, TEXT, gfx::BOLD);
         // room for the Fastest tag after the value (row 1)
         std::string v = gfx::ellipsize(rows[i].value, half - 28 - lw - (i == 0 ? 120 : 20), 20, rows[i].ok ? gfx::MONO : gfx::REGULAR);
-        vx += gfx::textMid(v, vx, cy, 20, rows[i].ok ? DOWN : MUTED, rows[i].ok ? gfx::MONO : gfx::REGULAR) + 14;
+        vx += gfx::textMid(v, vx, cy, 20, !rows[i].ok ? MUTED : i == 0 ? DOWN : TEXT, rows[i].ok ? gfx::MONO : gfx::REGULAR) + 14;
         if (i == 0) {  // the recommended way: a small outlined tag
           const float tb = 2 / UI_SCALE, th = 26, tw = roundf((gfx::textWidth("Fastest", 14, gfx::BOLD) + 24) * UI_SCALE) / UI_SCALE;
           float tx = roundf(vx * UI_SCALE) / UI_SCALE, ty = roundf((cy - th / 2) * UI_SCALE) / UI_SCALE;
@@ -868,37 +1102,33 @@ int main(int, char**) {
         }
       }
       gfx::rect(rx, y, half, h, PANEL, 14, 1, LINE);
-      const char* pwText = locked ? "Password protected" : "No password: anyone on your network can open it (press \xE2\x80\x93 to set one)";
-      const char* hint = "Open on any computer or phone on the same network";
-      const char* ftpHint = locked ? "Any FTP client, passive mode: any user name, the password above" : "Any FTP client, passive mode: any user name and password";
+      const char* pwText = locked ? "Password protected: web page, FTP and terminal" : "No password: anyone on your network can connect";
+      const char* hint = "Open the web address on a computer or phone on your network";
+      const char* ftpHint = locked ? "For FTP, use passive mode and your password (no user name)" : "For FTP, use any FTP client in passive mode";
       float inner = half - 48;
-      gfx::textMid(gfx::ellipsize(pwText, inner, 16, gfx::BOLD), rx + 24, y + 32, 16, locked ? DOWN : TEXT, gfx::BOLD);
-      gfx::textMid(gfx::ellipsize(hint, inner, 16), rx + 24, y + 64, 16, MUTED);
-      gfx::textMid(gfx::ellipsize(ftpHint, inner, 16), rx + 24, y + 96, 16, MUTED);
-      y += h + 14;
+      gfx::textMid(gfx::ellipsize(pwText, inner, 16, gfx::BOLD), rx + 24, y + 28, 16, locked ? DOWN : TEXT, gfx::BOLD);
+      gfx::textMid(gfx::ellipsize(hint, inner, 16), rx + 24, y + 56, 16, MUTED);
+      gfx::textMid(gfx::ellipsize(ftpHint, inner, 16), rx + 24, y + 84, 16, MUTED);
+      y += h + GAP;
     }
-    {  // terminal
-      const float h = 150;
+    {  // terminal: one example; every command and option is in Help
+      const float h = 48 + 40 + 16 + 24 + 14;
       gfx::rect(M, y, CW, h, PANEL, 14, 1, LINE);
-      gfx::rect(M, y, 6, h, UP, 3);
       gfx::text("Transfer by terminal", M + 28, y + 14, 18, TEXT, gfx::BOLD);
-      const char* hint = "Python 3 \xC2\xB7 get sw2xfer.py from Help on the web page";
-      gfx::text(hint, W - M - 28 - gfx::textWidth(hint, 16), y + 16, 16, MUTED);
-      struct Row { const char* label; const char* verb; gfx::Color c; } rows[2] = {{"Upload", "upload", UP}, {"Download", "download", DOWN}};
-      float ry = y + 50;
-      for (auto& r : rows) {
-        gfx::text(r.label, M + 28, ry + 9, 18, r.c, gfx::BOLD);  // plain coloured label, not a button
-        float bx = M + 160, bw = W - M - 28 - bx;
-        gfx::rect(bx, ry, bw, 40, BG, 8, 1, LINE);
-        std::string cmd = "python3 sw2xfer.py --host " + host + " " + r.verb + " /SourceFileOrFolder /DestinationPath";
-        gfx::text(gfx::ellipsize(cmd, bw - 32, 20, gfx::MONO), bx + 16, ry + 8, 20, TEXT, gfx::MONO);
-        ry += 48;
-      }
-      y += h + 16;
+      const std::string hint = "Requires Python 3 on your computer, and sw2xfer.py from http://" + host + ":" + std::to_string(cfg.httpPort) + "/sw2xfer.py or https://github.com/rodpad/SW2Transfer";
+      gfx::text(gfx::ellipsize(hint, CW - 56 - 260, 16), W - M - 28 - std::min(gfx::textWidth(hint, 16), CW - 56 - 260), y + 16, 16, MUTED);
+      float ry = y + 48;
+      gfx::text("Upload example", M + 28, ry + 9, 18, TEXT, gfx::BOLD);
+      float bx = M + 28 + gfx::textWidth("Upload example", 18, gfx::BOLD) + 24, bw = W - M - 28 - bx;
+      gfx::rect(bx, ry, bw, 40, BG, 8, 1, LINE);
+      std::string cmd = "python3 sw2xfer.py --host " + host + " upload /SourceFileOrFolder /DestinationPath";
+      gfx::text(gfx::ellipsize(cmd, bw - 32, 20, gfx::MONO), bx + 16, ry + 8, 20, TEXT, gfx::MONO);
+      gfx::text("To see every command and option, choose Help.", M + 28, ry + 40 + 16, 16, MUTED);
+      y += h + GAP;
     }
 
     // Speed + graph
-    float gw = W - 2 * M, gh = 180;
+    float gw = W - 2 * M, gh = 184;
     gfx::rect(M, y, gw, gh, PANEL, 14, 1, LINE);
     gfx::text("Total", M + 24, y + 16, 18, MUTED);
     gfx::text(mbs(speedUp + speedDown), M + 24, y + 40, 40, TEXT, gfx::BOLD);
@@ -922,16 +1152,17 @@ int main(int, char**) {
       for (int i = 0; i < HIST; i++) if (histUp[i] + histDown[i] > 0) any = true;
       // Label over the bars, on a backing in the graph's background colour
       // (slightly see-through) so it stays readable when bars are behind it.
-      std::string label = any ? "peak " + mbs(peak) + (graphLive ? " \xC2\xB7 last 60 s" : " \xC2\xB7 last transfer (paused)")
-                              : std::string("The graph moves while files are transferring");
-      gfx::rect(gx + 6, gy + 5, gfx::textWidth(label, 14) + 14, 24, rgb(0x111317, 0.85f), 6);
-      gfx::text(label, gx + 13, gy + 8, 14, MUTED);
+      if (any) {  // an empty graph says nothing
+        std::string label = "peak " + mbs(peak) + (graphLive ? " \xC2\xB7 last 60 s" : " \xC2\xB7 last transfer");
+        gfx::rect(gx + 6, gy + 5, gfx::textWidth(label, 14) + 14, 24, rgb(0x111317, 0.85f), 6);
+        gfx::text(label, gx + 13, gy + 8, 14, MUTED);
+      }
     }
 
     // Below the graph: Transfers (left half, down to the bottom of the
     // buttons) and Log (right half, above the buttons).
-    y += gh + 20;
-    const float GAP = 16, colW = (W - 2 * M - GAP) / 2, rightX = M + colW + GAP;
+    y += gh + GAP;
+    const float colW = (W - 2 * M - GAP) / 2, rightX = M + colW + GAP;
     const float btnTop = gfx::UI_H - 70, btnBottom = gfx::UI_H - 14;
     {  // Transfers
       float th = btnBottom - y, inner = colW - 48;
@@ -975,7 +1206,7 @@ int main(int, char**) {
       }
     }
     {  // Log, with this session's (or the plugin's) totals in its header
-      float lh = btnTop - 12 - y, inner = colW - 48;
+      float lh = btnTop - GAP - y, inner = colW - 48;
       gfx::rect(rightX, y, colW, lh, PANEL, 14, 1, LINE);
       gfx::text("Log", rightX + 24, y + 14, 18, TEXT, gfx::BOLD);
       if (viaPlugin)
@@ -991,27 +1222,22 @@ int main(int, char**) {
     }
 
     // Footer
-    if (cancelAsk > 0 && nowSec() - cancelAsk >= 3.0) cancelAsk = 0;
     if (toastUntil > 0 && nowSec() > toastUntil) { toastUntil = 0; toast.clear(); }
     if (!toast.empty()) {
       float aw = gfx::textWidth(toast, 20, gfx::BOLD) + 48;
       gfx::rect((W - aw) / 2, gfx::UI_H - 132, aw, 44, toastBad ? ACCENT : rgb(0x2f8f4e), 22);
       gfx::textMid(toast, (W - aw) / 2 + 24, gfx::UI_H - 132 + 22, 20, TEXT, gfx::BOLD);
     }
-    if (cancelAsk > 0) {
-      const char* ask = "Press X again to cancel all transfers";
-      float aw = gfx::textWidth(ask, 20, gfx::BOLD) + 48;
-      gfx::rect((W - aw) / 2, gfx::UI_H - 132, aw, 44, ACCENT, 22);
-      gfx::textMid(ask, (W - aw) / 2 + 24, gfx::UI_H - 132 + 22, 20, TEXT, gfx::BOLD);
-    }
     {  // buttons under the log: press them, or tap them
+      // (the keys are what the main loop acts on; only Exit's, + and B, are shown and work on their own)
       struct B { const char* key; const char* label; u64 code; } bs[] = {
-        {"A", "Plugin", HidNpadButton_A}, {"\xE2\x80\x93", "Password", HidNpadButton_Minus}, {"X", "Cancel all", HidNpadButton_X},
-        {"Y", "Help", HidNpadButton_Y}, {"+", "Exit", HidNpadButton_Plus}};
+        {"", "Plugin", HidNpadButton_A}, {"", "Password", HidNpadButton_Minus}, {"", "Cancel all", HidNpadButton_X},
+        {"", "Help", HidNpadButton_Y}, {"+/B", "Exit", HidNpadButton_Plus}};
+      g_focusCode = showHelp || showPanel || confirmKind ? 0 : mainFocus;
       // the largest text (22 down to 16) at which the row fits the right column
       float size = 22, total = 0;
       for (; size > 16; size -= 1) {
-        total = 4 * 12;
+        total = 4 * GAP;
         for (auto& b : bs) total += buttonWidth(b.key, b.label, size);
         if (total <= colW) break;
       }
@@ -1020,16 +1246,22 @@ int main(int, char**) {
       for (int i = 0; i < 5; i++) {
         float bw = i == 4 ? W - M - bx : buttonWidth(bs[i].key, bs[i].label, size) + extra;
         touchButton(bx, btnTop, bw, btnBottom - btnTop, bs[i].key, bs[i].label, bs[i].code, size, true);
-        bx += bw + 12;
+        bx += bw + GAP;
       }
     }
     if (showHelp || showPanel) g_btns.clear();  // only the overlay's buttons can be tapped
+    g_focusCode = confirmKind ? 0 : showPanel ? panelFocus : helpFocus;
     if (showHelp) drawHelp(host, cfg.httpPort);
     if (showPanel) drawPluginPanel(panel);
     if (showPanel && !toast.empty()) {  // messages from the panel show over it
       float aw = gfx::textWidth(toast, 20, gfx::BOLD) + 48;
       gfx::rect((W - aw) / 2, 40, aw, 44, toastBad ? ACCENT : rgb(0x2f8f4e), 22);
       gfx::textMid(toast, (W - aw) / 2 + 24, 40 + 22, 20, TEXT, gfx::BOLD);
+    }
+    if (confirmKind) {  // over everything; only its two buttons can be pressed
+      g_btns.clear();
+      g_focusCode = confirmFocus;
+      drawConfirm(confirmText, confirmYes, confirmNo);
     }
     {
       std::lock_guard<std::mutex> lk(g_screen.mu);

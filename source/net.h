@@ -51,6 +51,11 @@ void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 std::vector<std::string> recentLog(int n);
 
 void setLogFile(const char* path);
+// Must run before the SD card is unmounted (fsdevUnmountAll/fsExit) in any
+// code that returns instead of ending its process: the plugin core does
+// (plugin_main.cpp, leave()). A log file still open then is closed at exit,
+// after FS, and that halts the console.
+void closeLogFile();
 // Keeps the last run's log as prev (one generation) and starts path empty, so a
 // crash or hang is still readable after the console restarts.
 void rotateLog(const char* path, const char* prev);

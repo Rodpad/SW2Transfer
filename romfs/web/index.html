@@ -14,15 +14,19 @@
   --up: #4fa3ff; --down: #5bd17a; --ok: #5bd17a; --err: #ff3b4f;
 }
 * { box-sizing: border-box; }
+html, body { min-height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
 header h1 { font-size: 18px; margin: 0 12px 0 0; letter-spacing: .2px; display: flex; align-items: center; gap: 10px; }
+header h1 a#home { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
 header h1 img { width: 32px; height: 32px; border-radius: 6px; display: block; }
 header h1 .t span { color: var(--accent); }
 header h1 .bg { font-size: 12px; font-weight: 600; color: #fff; background: #2f8f4e; border-radius: 999px; padding: 3px 10px; letter-spacing: .02em; cursor: help; }
 .meta { color: var(--muted); font-size: 13px; }
 .spacer { flex: 1; }
-label.opt { font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+header a.gh { font-size: 14px; color: var(--muted); text-decoration: none; border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
+header a.gh:hover { color: var(--text); background: var(--hover); }
+body.dragging { outline: 3px dashed var(--accent); outline-offset: -6px; }
 select, button, input[type=text] { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 button { cursor: pointer; }
 button:hover { background: var(--hover); }
@@ -141,13 +145,10 @@ h2 { font-size: 14px; margin: 0; }
 </head>
 <body>
 <header>
-  <h1><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span><span class="bg" id="bgBadge" hidden title="The SW2Transfer background plugin is handling your transfers on your Switch 2. It starts with the console and keeps going during games, while the SW2Transfer app is closed.">Background</span></h1>
+  <h1><a id="home" href="/" title="Go to the top of the SD card"><img src="/favicon.png" alt=""><span class="t">SW2<span>Transfer</span></span></a><span class="bg" id="bgBadge" hidden title="The SW2Transfer background plugin is handling your transfers on your Switch 2. It starts with the console and keeps going during games, while the SW2Transfer app is closed.">Background</span></h1>
   <span class="meta" id="free"></span>
   <span class="spacer"></span>
-  <label class="opt">Connections
-    <select id="conns"><option>1</option><option>2</option><option>4</option><option value="8" selected>8 (default)</option></select></label>
-  <label class="opt">Chunk
-    <select id="chunk"><option value="1">1 MB</option><option value="2" selected>2 MB (default)</option><option value="4">4 MB</option><option value="8">8 MB</option><option value="16">16 MB</option></select></label>
+  <a class="gh" href="https://github.com/rodpad/SW2Transfer" target="_blank" rel="noopener">GitHub</a>
 </header>
 <main>
   <section class="card">
@@ -175,10 +176,10 @@ h2 { font-size: 14px; margin: 0; }
     </div>
     <table><thead><tr id="head"></tr></thead><tbody id="list"></tbody></table>
   </section>
-  <div class="drop" id="drop">Drop files or folders here to upload them into the current folder</div>
+  <div class="drop" id="drop">Drop files or folders here or in the file list above to upload into the current folder</div>
   <section class="card">
     <div class="bar"><h2>Transfers</h2><span class="spacer"></span><span class="meta" id="total"></span><button id="cancelAll" class="danger">Cancel all</button><button id="clear">Clear finished</button></div>
-    <div id="xfers"><div class="empty">Nothing yet. Up to 4 files move at once; a file on its own is split across all connections.</div></div>
+    <div id="xfers"></div>
   </section>
 </main>
 <dialog id="loginDlg"><form class="help" id="loginForm">
@@ -243,14 +244,12 @@ h2 { font-size: 14px; margin: 0; }
     <li><b>The background plugin</b> (optional: add it from the SW2Transfer app on your Switch 2 by pressing A). It starts with the console and keeps file transfers available while the app is closed, even during games. The <b>Background</b> badge next to the title shows when the plugin is the one in use.</li>
   </ul>
   <p>When you open the app, the plugin pauses and the app takes over; when you close the app, the plugin resumes. This page follows along by itself. If the plugin is in the middle of a transfer, the app waits for it to finish before taking over.</p>
-  <h3>Speed settings</h3>
-  <p><b>Connections</b> is how many connections are used in all: up to 4 files move at once, and spare connections help big files. <b>Chunk</b> is the piece each one moves at a time. 8 connections with 2 MB chunks were fastest in tests.</p>
   <h3>Command-line client (Mac, Windows, Linux)</h3>
-  <p>Needs Python 3. <a href="/sw2xfer.py" download>Download sw2xfer.py</a>, then run it from the folder you saved it in. The last path is always the destination.</p>
+  <p>Needs Python 3. <a href="/sw2xfer.py" download>Download sw2xfer.py</a> (it's also at <a href="https://github.com/rodpad/SW2Transfer" target="_blank" rel="noopener">github.com/rodpad/SW2Transfer</a>), then run it from the folder you saved it in. The last path is always the destination.</p>
   <pre><code id="helpCmds"></code></pre>
   <p>Options: <code>-n 8</code> connections, <code>--chunk 2M</code> chunk size, <code>bench /path/test.bin</code> measures upload and download speed (the test file is deleted afterwards).</p>
   <h3>FTP</h3>
-  <p id="ftpHelp">Any FTP client works (FileZilla, Cyberduck, WinSCP, lftp&hellip;): server <code class="ftpHost"></code>, port <code class="ftpPort">6700</code>, passive mode. Without a password any user name and password are accepted; with one, use the SW2Transfer password with any user name (FTP sends it unencrypted). Clients that move several files at once, or one file in parts (<code>lftp pget</code>), get the multi-connection speed too.</p>
+  <p id="ftpHelp">Use any FTP client (FileZilla, Cyberduck, WinSCP, lftp&hellip;) with server <code class="ftpHost"></code>, port <code class="ftpPort">6700</code> and passive mode. If you set a password, use it here too; you don't need a user name. FTP sends the password unencrypted. Clients that move several files at once, or one file in parts (<code>lftp pget</code>), get the multi-connection speed too.</p>
 </div></dialog>
 <script>
 "use strict";
@@ -281,9 +280,9 @@ function appNote() {
   $("appNote").hidden = !on;
   if (on) $("appNote").textContent = `${so.name.replace(/ \(.*\)$/, "")} access requires the SW2Transfer app to be open on your Switch 2.`;
 }
-try { const c = localStorage.getItem("sw2t.conns"); if (c && [...$("conns").options].some((o) => o.value === c)) $("conns").value = c; const k = localStorage.getItem("sw2t.chunk"); if (k && [...$("chunk").options].some((o) => o.value === k)) $("chunk").value = k; } catch (e) {}
-$("conns").onchange = () => { try { localStorage.setItem("sw2t.conns", $("conns").value); } catch (e) {} };
-$("chunk").onchange = () => { try { localStorage.setItem("sw2t.chunk", $("chunk").value); } catch (e) {} };
+// Connections and chunk size are fixed here (sw2xfer.py can still change them);
+// settings saved by older versions of this page are dropped.
+try { localStorage.removeItem("sw2t.conns"); localStorage.removeItem("sw2t.chunk"); } catch (e) {}
 
 const enc = (p) => p.split("/").map(encodeURIComponent).join("/");
 const join = (a, b) => (a.endsWith("/") ? a : a + "/") + b;
@@ -436,7 +435,7 @@ function render() {
   list.innerHTML = "";
   shown = ents.map((e) => ({ path: join(cwd, e.name), name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: cwdRO || !!e.ro }));
   for (const id of ["mkdir", "upFiles", "upFolder"]) { $(id).disabled = cwdRO; $(id).title = cwdRO ? "This folder is read-only" : ""; }
-  $("drop").textContent = cwdRO ? "This folder is read-only: copy or download from it" : "Drop files or folders here to upload them into the current folder";
+  $("drop").textContent = cwdRO ? "This folder is read-only: copy or download from it" : "Drop files or folders here or in the file list above to upload into the current folder";
   for (const p of [...selected.keys()]) if (!shown.some((e) => e.path === p)) selected.delete(p);
   if (cwd !== srcOf(cwd).path) ents.unshift({ name: "..", dir: true, up: true });
   for (const e of ents) {
@@ -482,6 +481,7 @@ function render() {
 }
 async function guard(fn) { try { return await fn(); } catch (e) { alert(e.message); } }
 function go(p) { if (p !== cwd) selected.clear(); cwd = p; refresh(); }
+$("home").onclick = (e) => { e.preventDefault(); go("/"); window.scrollTo(0, 0); };  // the logo: the top of the SD card
 function crumbs() {
   const c = $("crumbs"); c.innerHTML = "";
   const mk = (label, path) => { const a = document.createElement("a"); a.href = "#"; a.textContent = label; a.onclick = (ev) => { ev.preventDefault(); go(path); }; return a; };
@@ -529,7 +529,7 @@ function paint() {
   $("total").textContent = speed ? speed.toFixed(1) + " MB/s" : "";
 }
 setInterval(paint, 250);
-$("clear").onclick = () => { for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].state !== "run") { xfers[i].el.remove(); xfers.splice(i, 1); } if (!xfers.length) $("xfers").innerHTML = `<div class="empty">Nothing yet.</div>`; };
+$("clear").onclick = () => { for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].state !== "run") { xfers[i].el.remove(); xfers.splice(i, 1); } if (!xfers.length) $("xfers").innerHTML = ""; };
 
 // Cancel all: every request of a transfer carries its id (?x=); after a
 // cancel the Switch refuses those ids (410), here or on any other device.
@@ -570,7 +570,7 @@ async function parallel(count, n, task) {
   await Promise.all(Array.from({ length: Math.min(n, Math.max(count, 1)) }, worker));
   if (failed) throw failed;
 }
-const settings = () => ({ n: +$("conns").value, chunk: +$("chunk").value * 1048576 });
+const settings = () => ({ n: 8, chunk: 2 * 1048576 });  // the fastest in tests
 // Up to FILES_AT_ONCE files are in flight, one connection each; connections
 // with no file of their own help a big file with its next chunks. So many
 // files go four at a time and a file on its own gets every connection. (From
@@ -1014,11 +1014,15 @@ $("fileIn").onchange = (e) => { for (const f of e.target.files) queueUpload(f, j
 $("dirIn").onchange = (e) => { for (const f of e.target.files) if (!skip(f.name)) queueUpload(f, join(cwd, f.webkitRelativePath || f.name)); e.target.value = ""; };
 const skip = (n) => n === ".DS_Store" || n.startsWith("._");
 const drop = $("drop");
-for (const t of [document.body]) {
-  t.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-  t.addEventListener("dragleave", (e) => { if (e.target === drop || !e.relatedTarget) drop.classList.remove("over"); });
+// Anywhere on the page: the whole window takes the drop (it uploads into the current folder).
+const dragOn = (on) => { drop.classList.toggle("over", on); document.body.classList.toggle("dragging", on); };
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+for (const t of [window]) {
+  t.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragOn(true); });
+  t.addEventListener("dragleave", (e) => { if (!e.relatedTarget) dragOn(false); });
   t.addEventListener("drop", async (e) => {
-    e.preventDefault(); drop.classList.remove("over");
+    if (!hasFiles(e)) return;
+    e.preventDefault(); dragOn(false);
     if (cwdRO) { alert("This folder is read-only."); return; }
     const base = cwd;
     const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);

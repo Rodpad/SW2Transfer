@@ -1,7 +1,15 @@
 // SW2Transfer as a kaiHEN plugin: the same HTTP server as the app, with no
-// screen, started by the kaiHEN bootstrap at boot from
-// /kaihen/plugins/sw2transfer.nso so it is always available, also while a game
-// runs. Built by Makefile.plugin with smaller buffers than the app (see there).
+// screen, always available from boot, also while a game runs. Built by
+// Makefile.plugin with smaller buffers than the app (see there).
+//
+// This is the plugin's "core", an NRO (/switch/sw2transfer/plugin/
+// sw2transfer-core.nro). kaiHEN starts the wrapper (/kaihen/plugins/
+// sw2transfer.nso, plugin/wrapper_main.cpp), which loads this into its
+// process and runs it with the homebrew loader ABI: this gets its heap and
+// the SM and FS sessions from the wrapper. When it stops with the restart
+// request there (/switch/sw2transfer/plugin-restart, from the app), the
+// wrapper loads the core file again, so an update runs without a console
+// restart.
 //
 // Not released yet: an experiment. Without a screen, the web page, the
 // command line and the log file (sdmc:/switch/sw2transfer/plugin-log.txt) are
@@ -11,7 +19,6 @@
 #include "ops.h"
 #include "auth.h"
 #include <switch.h>
-#include <kaihen/plugin.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <time.h>
@@ -30,34 +37,27 @@ extern const unsigned char asset_index_html[], asset_favicon_png[], asset_sw2xfe
 extern const size_t asset_index_html_size, asset_favicon_png_size, asset_sw2xfer_py_size;
 
 // ---------------------------------------------------------------- process setup
-// A plugin has no services before pluginRuntimeInitialize() and replaces the
-// application setup (see <kaihen/plugin.h>).
+// The wrapper has set up the process (kaiHEN's plugin runtime); this replaces
+// the application setup and uses what the wrapper hands over.
 extern "C" {
 extern char* fake_heap_start;
 void __libnx_init_time(void);  // in libounce, not in its headers: sets up time() after timeInitialize()
 extern char* fake_heap_end;
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0;  // chosen in __libnx_initheap below
+size_t __nx_heap_size = 0;  // the wrapper's (see __libnx_initheap below)
 u32 __nx_fs_num_sessions = 4;
 void __appInit(void) {}
 void __appExit(void) {}
 
 static size_t g_heapSize = 0;
-// libnx stops the program with an error when the heap it asks for is not
-// available. At boot that would be a fatal error in a background process, so
-// ask for less instead, and the server sizes itself to what it got.
+// The heap is the part of the process heap that the wrapper gives (never
+// svcSetHeapSize here: that would take the wrapper's memory away). Without
+// the wrapper there is nothing to run on: leave.
 void __libnx_initheap(void) {
-  static const size_t tries[] = {64u << 20, 48u << 20, 32u << 20, 24u << 20, 16u << 20};
-  for (size_t sz : tries) {
-    void* addr = nullptr;
-    if (R_SUCCEEDED(svcSetHeapSize(&addr, sz))) {
-      fake_heap_start = (char*)addr;
-      fake_heap_end = (char*)addr + sz;
-      g_heapSize = sz;
-      return;
-    }
-  }
-  svcExitProcess();  // no memory at all: leave quietly rather than crash the boot
+  if (!envHasHeapOverride()) svcExitProcess();
+  fake_heap_start = (char*)envGetHeapOverrideAddr();
+  fake_heap_end = fake_heap_start + envGetHeapOverrideSize();
+  g_heapSize = envGetHeapOverrideSize();
 }
 }
 
@@ -82,7 +82,9 @@ static std::string initSockets() {
     c.sb_efficiency = t.eff;
     c.num_bsd_sessions = 6;  // network threads + spare
     c.bsd_service_type = BsdServiceType_Auto;
-    if (R_SUCCEEDED(socketInitialize(&c))) return t.name;
+    Result rc = socketInitialize(&c);
+    if (R_SUCCEEDED(rc)) return t.name;
+    logf("sockets (%s): 0x%x", t.name, rc);
   }
   return "";
 }
@@ -94,26 +96,68 @@ static time_t settingsTime(const char* path) {
   return stat(path, &st) == 0 ? st.st_mtime : 0;
 }
 
+static const char* RESTART_FILE = "sdmc:/switch/sw2transfer/plugin-restart";  // the app's restart request (the wrapper acts on it)
+static const char* RUNNING_FILE = "sdmc:/switch/sw2transfer/plugin-running.txt";  // which core runs, for the app
+// The wrapper's boot guard (see wrapper_main.cpp): removed once the network
+// is up, created again just before returning to the wrapper.
+static const char* GUARD_FILE = "sdmc:/switch/sw2transfer/plugin-guard";
+static void setGuard() { if (FILE* f = fopen(GUARD_FILE, "w")) fclose(f); }
+
+// Everything this core opened closes before it returns: the wrapper keeps
+// running in the same process, and loads the next core into it.
+// Each step is logged before it runs, so a log that stops shows which one
+// failed.
+//
+// !!! CRITICAL: THIS HALTS THE WHOLE CONSOLE IF IT IS GOT WRONG !!!
+// Every FILE* (fopen), fd and directory handle the core opened must be closed
+// BEFORE fsdevUnmountAll()/fsExit() below. When main returns, the C library
+// closes whatever is still open (exit -> fclose), and by then the SD card is
+// unmounted and FS is closed. In this plugin process that is not a quiet
+// error: the Switch 2 stops with a hard system halt (seen twice on
+// 2026-12-09, at boot and on a live plugin update, before closeLogFile()
+// was added). So:
+//  - a new long-lived open file in the core gets closed here, before
+//    fsdevUnmountAll(), like the log (closeLogFile());
+//  - nothing may log to a file, or touch sdmc:, after closeLogFile();
+//  - every path out of main that has opened files goes through leave().
+// The wrapper's boot guard (plugin-guard) only limits the damage to one halt;
+// it does not prevent it. Test any change here with a live update (A in the
+// app's plugin panel) before release.
+static int leave(int code, bool sockets) {
+  logf("returning to the wrapper (%d)", code);
+  setGuard();
+  if (sockets) { logf("leaving: sockets"); socketExit(); }
+  logf("leaving: time");
+  timeExit();
+  logf("leaving: SD card, FS and SM (the last line of this log)");
+  closeLogFile();  // MUST stay before fsdevUnmountAll(): see CRITICAL above
+  fsdevUnmountAll();
+  fsExit();
+  smExit();
+  return code;
+}
+
 int main(int, char**) {
-  Handle ready;
-  if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
+  // The wrapper's SM session (an override, which this does not close): the
+  // services below other than FS (sockets, time) are asked for through it.
+  if (R_FAILED(smInitialize())) return 1;
   sysfs::captureRoot();  // before fsInitialize turns the bootstrap's FS root into the shared session
 
   FsFileSystem sd;
-  if (R_FAILED(fsInitialize()) || R_FAILED(fsOpenSdCardFileSystem(&sd))) {
-    svcSignalEvent(ready);
-    pluginRuntimeExit();
-    return 1;
-  }
+  if (R_FAILED(fsInitialize()) || R_FAILED(fsOpenSdCardFileSystem(&sd))) { smExit(); return 1; }
   fsdevMountDevice("sdmc", sd);
-  if (R_SUCCEEDED(timeInitialize())) __libnx_init_time();  // for sign-in expiry
+  Result trc = timeInitialize();
+  if (R_SUCCEEDED(trc)) __libnx_init_time();  // for sign-in expiry
 
   static const char* SETTINGS = "sdmc:/switch/sw2transfer/settings.json";
   mkdir("sdmc:/switch", 0777);
   mkdir("sdmc:/switch/sw2transfer", 0777);
   rotateLog("sdmc:/switch/sw2transfer/plugin-log.txt", "sdmc:/switch/sw2transfer/plugin-log-previous.txt");  // (the last run's, kept)
   setLogFile("sdmc:/switch/sw2transfer/plugin-log.txt");
-  logf("SW2Transfer %s background plugin, heap %u MB", APP_VERSION, (unsigned)(g_heapSize >> 20));
+  logf("SW2Transfer %s background plugin (core, run by the wrapper), heap %u MB", g_buildLabel, (unsigned)(g_heapSize >> 20));
+  // The app reads this to know which build runs, and that it can be
+  // restarted in place (paused, it has no port open to ask).
+  if (FILE* f = fopen(RUNNING_FILE, "w")) { fprintf(f, "%s\nwrapper\n", g_buildLabel); fclose(f); }
 
   g_webPage.assign((const char*)asset_index_html, asset_index_html_size);
   g_favicon.assign((const char*)asset_favicon_png, asset_favicon_png_size);
@@ -122,6 +166,7 @@ int main(int, char**) {
   auth::init(SETTINGS);
   time_t settingsSeen = settingsTime(SETTINGS);
   logf("password: %s", auth::enabled() ? "on" : "off");
+  if (R_FAILED(trc)) logf("time: 0x%x", trc);
 
   std::string sockMode = initSockets();
   logf("sockets: %s", sockMode.empty() ? "FAILED" : sockMode.c_str());
@@ -134,10 +179,8 @@ int main(int, char**) {
     logf("cores allowed 0x%llx, memory used %llu of %llu KB, clock %lld", (unsigned long long)mask,
          (unsigned long long)(used >> 10), (unsigned long long)(total >> 10), (long long)time(nullptr));
   }
-  // Ready as soon as our own setup is done; the network may come up later.
-  svcSignalEvent(ready);
-  logf("ready signalled");
-  if (sockMode.empty()) { pluginRuntimeExit(); return 1; }
+  if (sockMode.empty()) return leave(1, false);
+  remove(GUARD_FILE);  // started: a console restart from here on loads this core again
 
   ServerConfig cfg;
   cfg.netThreads = 2;
@@ -211,8 +254,7 @@ int main(int, char**) {
     serverStop();
   }
   opsStop();  // waits for the clean-up of unfinished uploads
-  logf("stopped until the console restarts");
-  socketExit();
-  pluginRuntimeExit();
-  return 0;
+  struct stat rst;
+  logf(stat(RESTART_FILE, &rst) == 0 ? "stopped: the wrapper starts the plugin file again" : "stopped until the console restarts");
+  return leave(0, true);
 }

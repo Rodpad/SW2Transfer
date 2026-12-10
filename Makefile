@@ -11,7 +11,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	SW2Transfer
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	2.0.3
+APP_VERSION	:=	2.1.0
 
 TARGET		:=	sw2transfer
 BUILD		:=	build
@@ -58,10 +58,11 @@ $(BUILD):
 	@# Build stamp (git commit, "+" when there are uncommitted changes), rewritten only when it changes.
 	@printf '#define BUILD_ID "%s"\n' "$$(git rev-parse --short HEAD 2>/dev/null)$$(git diff --quiet HEAD 2>/dev/null || echo +)" > source/buildid.h.new
 	@cmp -s source/buildid.h.new source/buildid.h && rm source/buildid.h.new || mv source/buildid.h.new source/buildid.h
-	@# The background plugin is built too and travels inside the app, which installs it.
+	@# The background plugin (its wrapper and its core) is built too and travels inside the app, which installs it.
 	@PATH="$(DEVKITPRO)/devkitA64/bin:$(DEVKITPRO)/tools/bin:$$PATH" $(MAKE) --no-print-directory -f Makefile.plugin
 	@mkdir -p $(ROMFS)/plugin
 	@cmp -s sw2transfer-plugin.nso $(ROMFS)/plugin/sw2transfer.nso || (cp sw2transfer-plugin.nso $(ROMFS)/plugin/sw2transfer.nso && rm -f $(TARGET).nro)
+	@cmp -s sw2transfer-core.nro $(ROMFS)/plugin/sw2transfer-core.nro || (cp sw2transfer-core.nro $(ROMFS)/plugin/sw2transfer-core.nro && rm -f $(TARGET).nro)
 	@[ ! -f $(TARGET).nro ] || [ -z "$$(find $(ROMFS) -type f -newer $(TARGET).nro)" ] || rm -f $(TARGET).nro
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 clean:
