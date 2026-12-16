@@ -26,7 +26,7 @@ header h1 .t span { color: var(--accent); }
 header a.gh { font-size: 14px; color: var(--muted); text-decoration: none; border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
 header a.gh:hover { color: var(--text); background: var(--hover); }
 body.dragging { outline: 3px dashed var(--accent); outline-offset: -6px; }
-select, button, input[type=text], textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+select, button, input[type=text], input[type=search], textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 button { cursor: pointer; }
 button:hover { background: var(--hover); }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
@@ -75,6 +75,20 @@ tr.row.open td { border-bottom: 0; }
 tr.acts.open td { border-bottom: 1px solid var(--line); }
 tr.row:has(+ tr.acts:last-child) td, tr.acts.open:last-child td { border-bottom: 0; }
 td.sel { width: 1%; padding-right: 0; }
+/* Search: a box in the toolbar; each result shows the folder it is in under its name. */
+#search { width: 220px; }
+#search::placeholder { color: var(--muted); }
+td.name .where { display: block; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; padding-left: 22px; }
+#searchNote button { padding: 2px 10px; font-size: 13px; }
+/* While a search runs: a turning ring, a counter of folders looked in, and a
+   bar sliding under the note, so a long search visibly hasn't stalled. */
+.spin { display: inline-block; flex: none; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px; border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+.spin[hidden] { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#searchNote { position: relative; overflow: hidden; }
+#searchNote.busy::after { content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 30%; background: var(--accent); animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+#searchMsg .count { font-variant-numeric: tabular-nums; }
 input[type=password] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
 input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; vertical-align: middle; }
 tr.row.picked { background: color-mix(in srgb, var(--accent) 10%, transparent); }
@@ -135,6 +149,9 @@ h2 { font-size: 14px; margin: 0; }
   .bar { padding: 10px 12px; }
   .bar > .crumbs { flex: 1 1 auto; }
   .bar > button { flex: 1 1 auto; white-space: nowrap; }
+  .bar > #search { flex: 1 1 100%; width: auto; order: 1; }
+  td.name { flex-wrap: wrap; }
+  td.name .where { flex: 1 1 100%; overflow-wrap: anywhere; }
   .selbar > #selCount { flex: 1 1 calc(100% - 40px); }
   .selbar > button { flex: 1 1 40%; }
   td { padding: 8px 10px; }
@@ -162,7 +179,11 @@ h2 { font-size: 14px; margin: 0; }
   .xhead .n { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
   .help { padding: 16px; }
 }
-@media (prefers-reduced-motion: reduce) { .acts-in { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .acts-in { transition: none; }
+  .spin { animation-duration: 3s; }  /* slower, but still turning: it is the sign the search is alive */
+  #searchNote.busy::after { animation: none; width: 100%; opacity: 0.4; }
+}
 /* File viewer. The text area uses Notepad++'s default style (light, Consolas, grey line-number margin). */
 #viewDlg { width: min(1200px, calc(100vw - 24px)); height: calc(100vh - 40px); max-height: none; }
 #viewDlg[open] { display: flex; flex-direction: column; }
@@ -208,6 +229,7 @@ h2 { font-size: 14px; margin: 0; }
       <select id="source" title="What to browse: the SD card, or one of the console's read-only sources" hidden></select>
       <div class="crumbs" id="crumbs"></div>
       <span class="spacer"></span>
+      <input type="search" id="search" placeholder="Search this folder" title="Finds files and folders here and in every folder inside it whose name contains what you type. Put it in quotes for that exact name." aria-label="Search this folder and its subfolders" autocomplete="off" spellcheck="false">
       <button id="logout" hidden>Sign out</button>
       <button id="help">Help</button>
       <button id="mkdir">New folder</button>
@@ -217,6 +239,7 @@ h2 { font-size: 14px; margin: 0; }
       <input type="file" id="dirIn" webkitdirectory multiple hidden>
     </div>
     <div class="bar notice" id="appNote" hidden></div>
+    <div class="bar notice" id="searchNote" hidden><span class="spin" id="searchSpin" hidden></span><span id="searchMsg"></span><span class="spacer"></span><button id="searchClose">Close search</button></div>
     <div class="bar selbar">
       <input type="checkbox" id="selAll" title="Select everything in this folder">
       <span class="meta" id="selCount">Tick items to download, copy, move or delete several at once</span>
@@ -290,6 +313,7 @@ h2 { font-size: 14px; margin: 0; }
     <li>Each file has <b>View</b>, <b>Checksum</b> and <b>Download</b>, and files and folders have <b>Rename</b> and <b>Delete</b> (deleting a folder removes everything in it). <b>New folder</b> makes a folder here.</li>
     <li><b>Checksum</b> works out a file's SHA-256 checksum on the Switch, without downloading it, so you can check that it matches the original. It takes as long as reading the file from the SD card, and its progress shows under Transfers. When it's done, it shows the checksum, ready to copy. Transfers don't work out checksums, so they're just as fast either way.</li>
     <li><b>View</b> shows a file without downloading it: pictures (PNG, JPEG, GIF, WebP, BMP, SVG, ICO, AVIF) as themselves, click for actual size; anything else as <b>Text</b>, coloured as Notepad++ colours its language (pick another from the menu), or as <b>Hex</b>: switch between them at the top. Readable files (text, code, settings, logs) open as text, others as hex. Only the start of a big file is shown, the first 1 MB of text or 64 KB as hex, and pictures over 64 MB aren't shown: download the file for all of it. <b>Prev</b> and <b>Next</b> (or the arrow keys) step through the folder's files.</li>
+    <li><b>Search</b> (the box at the top) finds files and folders by name in the folder you are in and every folder inside it. It finds names that contain what you type, wherever it is in the name; <code>*</code> and <code>?</code> work as wildcards. Put it in quotes, like <code>"boot.dat"</code>, for that exact name only. Capitals don't matter. Click a folder in the results to open it, or a file for its buttons, including <b>Open folder</b>, which takes you to the folder it is in. While it searches, the note above the list shows how many folders it has looked in and what it has found so far; <b>Stop search</b> ends it. <b>Close search</b> (or emptying the box) goes back to the folder.</li>
     <li>Tick the boxes to work on several items: <b>Download selected</b> saves them (see below), <b>Copy to&hellip;</b> and <b>Move to&hellip;</b> let you click through folders to pick the destination, <b>Delete</b> removes them. The box in the bar ticks everything in the folder.</li>
     <li><b>Password:</b> press &minus; on the Switch to set one. This page then asks for it, and keeps you signed in for 12 hours; <b>Sign out</b> ends it early.</li>
     <li><b>Cancel transfers</b> (under Transfers) stops every transfer and copy, from any device. Unfinished uploads and copies are deleted from the Switch. On the Switch, press X twice; in a terminal, <code>sw2xfer.py cancel</code>.</li>
@@ -436,6 +460,7 @@ function sorted(ents) {
   });
 }
 async function refresh() {
+  if (search) { crumbs(); return runSearch(); }
   try {
     const j = await api("GET", "/api/list", { path: cwd });
     cwd = j.path;
@@ -494,16 +519,107 @@ function gotInfo(j) {
   if (was && was !== by && (waitingForApp || srcOf(cwd).needsApp)) refresh();
 }
 setInterval(() => { if (!document.hidden) api("GET", "/api/info", {}).then(gotInfo).catch(() => {}); }, 3000);
+// ---------------------------------------------------------------- search
+// The box in the toolbar searches the folder you are in and everything under
+// it, on the Switch. Plain words match anywhere in a name (*word*; * and ?
+// are wildcards); "in quotes" matches that exact name. Case is ignored.
+let search = null;  // { base, q, exact, results, busy, error, stopped, t0, folders, found }
+const searchSid = Math.random().toString(36).slice(2);  // a new search from this page stops the last one
+let searchSeq = 0;
+function parseSearch(text) {
+  const t = text.trim(), m = /^"(.*)"$/.exec(t);
+  return m ? { q: m[1], exact: true } : { q: t, exact: false };
+}
+async function runSearch() {
+  const seq = ++searchSeq, s = search;
+  s.busy = true; s.error = ""; s.t0 = Date.now(); s.folders = 0; s.found = 0; render();
+  // While it runs, ask the Switch how far it has got, and update the note
+  // (the time goes up every second even if the Switch is slow to answer).
+  let asking = false;
+  const tick = setInterval(() => {
+    if (seq !== searchSeq || s !== search || !s.busy) return clearInterval(tick);
+    searchNote();
+    if (asking) return;
+    asking = true;
+    api("GET", "/api/search", { sid: searchSid, progress: "1" })
+      .then((p) => { if (seq === searchSeq && s === search && s.busy && p.running) { s.folders = p.folders; s.found = p.found; searchNote(); } })
+      .catch(() => {}).finally(() => { asking = false; });
+  }, 1000);
+  try {
+    const j = await api("GET", "/api/search", { path: s.base, q: s.q, exact: s.exact ? "1" : "0", sid: searchSid });
+    if (seq !== searchSeq || s !== search) return;
+    s.base = j.path; s.results = j.results; s.stopped = j.stopped || "";
+  } catch (e) {
+    if (seq !== searchSeq || s !== search) return;
+    s.results = []; s.error = e.message;
+  }
+  clearInterval(tick);
+  s.busy = false; render();
+}
+function startSearch() {
+  const { q, exact } = parseSearch($("search").value);
+  if (!q) return endSearch();
+  search = { base: search ? search.base : cwd, q, exact, results: [], busy: true, error: "", stopped: "" };
+  selected.clear(); openPath = null;
+  runSearch();
+}
+// Leaves the results (and stops a search still running on the Switch).
+function dropSearch() {
+  if (!search) return false;
+  if (search.busy) api("GET", "/api/search", { sid: searchSid }).catch(() => {});
+  search = null; searchSeq++;
+  $("search").value = ""; $("searchNote").hidden = true;
+  selected.clear(); openPath = null;
+  return true;
+}
+function endSearch() { if (dropSearch()) render(); }
+function searchNote() {
+  $("searchNote").hidden = !search;
+  if (!search) return;
+  const what = search.exact ? `named \u201c${search.q}\u201d` : `matching \u201c${search.q}\u201d`;
+  const so = srcOf(search.base);
+  const where = search.base === so.path ? "on " + (so.path === "/" ? "the SD card" : so.name)
+    : "in " + search.base.slice(so.path === "/" ? 0 : so.path.length) + " and its subfolders";
+  const n = search.results.length, busy = search.busy;
+  $("searchSpin").hidden = !busy;
+  $("searchNote").classList.toggle("busy", busy);
+  $("searchClose").textContent = busy ? "Stop search" : "Close search";
+  if (busy) {
+    const secs = Math.floor((Date.now() - search.t0) / 1000), num = (x) => x.toLocaleString();
+    const done = search.folders ? ` \u2014 looked in ${num(search.folders)} folder${search.folders === 1 ? "" : "s"}, ${search.found ? num(search.found) + " found so far" : "nothing found yet"}` : "";
+    const c = document.createElement("span"); c.className = "count";
+    c.textContent = `${done}${secs >= 2 ? ` (${secs} s)` : ""}\u2026`;
+    $("searchMsg").replaceChildren(`Searching for files and folders ${what} ${where}`, c);
+    return;
+  }
+  $("searchMsg").textContent = search.error ? `Search failed: ${search.error}`
+    : `${n === 0 ? "Nothing" : n === 1 ? "1 item" : n + " items"} ${what} ${where}` +
+      (search.stopped === "time" ? ". The search stopped after a minute, so there may be more: search a smaller folder." :
+       search.stopped === "results" ? `. Only the first ${n} are shown: search for something more specific.` : "");
+}
+$("search").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); startSearch(); } });
+$("search").addEventListener("input", () => { if (!$("search").value.trim()) endSearch(); });  // emptied, or its × pressed
+$("searchClose").onclick = endSearch;
+const parentDir = (p) => p.replace(/\/[^/]*$/, "") || "/";
+// Goes to the folder an item is in, with the item's buttons showing.
+function showInFolder(p) {
+  dropSearch();
+  openPath = p; cwd = parentDir(p);
+  refresh().then(() => { const r = [...document.querySelectorAll("tr.row.open")][0]; if (r) r.scrollIntoView({ block: "center" }); });
+}
+
 function render() {
   const list = $("list");
+  searchNote();
   header();
-  const ents = sorted(listing);
+  // Search results carry their own path; the folder's entries are in cwd.
+  const ents = sorted(search ? search.results.map((r) => ({ ...r, name: r.path.slice(r.path.lastIndexOf("/") + 1) })) : listing.map((e) => ({ ...e, path: join(cwd, e.name), ro: cwdRO || !!e.ro })));
   list.innerHTML = "";
-  shown = ents.map((e) => ({ path: join(cwd, e.name), name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: cwdRO || !!e.ro }));
+  shown = ents.map((e) => ({ path: e.path, name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: !!e.ro }));
   for (const id of ["mkdir", "upFiles", "upFolder"]) { $(id).disabled = cwdRO; $(id).title = cwdRO ? "This folder is read-only" : ""; }
   $("drop").textContent = cwdRO ? "This folder is read-only: copy or download from it" : "Drop files or folders here or in the file list above to upload into the current folder";
   for (const p of [...selected.keys()]) if (!shown.some((e) => e.path === p)) selected.delete(p);
-  if (cwd !== srcOf(cwd).path) ents.unshift({ name: "..", dir: true, up: true });
+  if (!search && cwd !== srcOf(cwd).path) ents.unshift({ name: "..", dir: true, up: true });
   for (const e of ents) {
     const tr = document.createElement("tr"); tr.className = "row";
     const td = (cls, text) => { const c = document.createElement("td"); c.className = cls; if (text !== undefined) c.textContent = text; return c; };
@@ -511,7 +627,13 @@ function render() {
     name.innerHTML = `<span class="icon">${e.dir ? "&#128193;" : "&#128196;"}</span>`;
     name.append(e.up ? ".. (up)" : e.name);
     name.title = e.up ? "Up one folder" : e.name;
-    const p = e.up ? cwd.replace(/\/[^/]*$/, "") || "/" : join(cwd, e.name);
+    const p = e.up ? parentDir(cwd) : e.path;
+    if (search) {  // where it is, under its name
+      const base = search.base, dir = parentDir(p), rel = dir === base ? "" : dir.slice(base === "/" ? 1 : base.length + 1);
+      const w = document.createElement("span"); w.className = "where";
+      w.textContent = rel ? "in " + rel : "here";
+      name.append(w); name.title = p;
+    }
     const size = td("num c-size", e.dir ? "" : human(e.size));
     const created = td("num c-created", e.up ? "" : fmtTime(e.created));
     const modified = td("num c-modified", e.up ? "" : fmtTime(e.modified));
@@ -520,7 +642,7 @@ function render() {
       cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = selected.has(p);
       cb.setAttribute("aria-label", "Select " + e.name);
       tr.classList.toggle("picked", cb.checked);
-      cb.onchange = () => { if (cb.checked) selected.set(p, { path: p, name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: cwdRO || !!e.ro }); else selected.delete(p); tr.classList.toggle("picked", cb.checked); selUpdate(); };
+      cb.onchange = () => { if (cb.checked) selected.set(p, { path: p, name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: !!e.ro }); else selected.delete(p); tr.classList.toggle("picked", cb.checked); selUpdate(); };
       sel.append(cb);
     }
     // A folder opens (its ⋯ shows its buttons). A file's buttons slide out under it,
@@ -530,7 +652,7 @@ function render() {
     name.onclick = () => { if (e.dir) go(p); else if (act.childElementCount) toggleRow(tr, p); };
     if (!e.up) {
       const ren = document.createElement("button"); ren.textContent = "Rename";
-      ren.onclick = async () => { const to = prompt("New name", e.name); if (!to || to === e.name) return; await guard(() => api("POST", "/api/rename", { from: p, to: join(cwd, to) })); refresh(); };
+      ren.onclick = async () => { const to = prompt("New name", e.name); if (!to || to === e.name) return; await guard(() => api("POST", "/api/rename", { from: p, to: join(parentDir(p), to) })); refresh(); };
       const del = document.createElement("button"); del.textContent = "Delete";
       del.onclick = async () => { if (!confirm(`Delete ${e.name}${e.dir ? " and everything in it" : ""}?`)) return; await guard(() => api("POST", "/api/delete", { path: p, recursive: e.dir ? "1" : "0" })); refresh(); };
       if (!e.dir) {
@@ -543,10 +665,16 @@ function render() {
         dl.onclick = () => download(p, e.size);
         act.append(vw, " ", sum, " ", dl, " ");
       }
-      if (!cwdRO && !e.ro) act.append(ren, " ", del);
+      if (search) {
+        const of = document.createElement("button"); of.textContent = "Open folder";
+        of.title = "Go to the folder this is in"; of.onclick = () => showInFolder(p);
+        act.append(of, " ");
+      }
+      if (!e.ro) act.append(ren, " ", del);
       if (e.dir && act.childElementCount) {
         const more = document.createElement("button"); more.textContent = "⋯";
-        more.title = "Rename or delete"; more.setAttribute("aria-label", "Rename or delete " + e.name);
+        const what = search ? "Open its folder, rename or delete" : "Rename or delete";
+        more.title = what; more.setAttribute("aria-label", what + " " + e.name);
         more.onclick = () => toggleRow(tr, p);
         moreCell.append(more);
       }
@@ -559,17 +687,22 @@ function render() {
       if (p === openPath) { tr.classList.add("open"); acts.classList.add("open"); }
     }
   }
-  if (!listing.length) list.insertAdjacentHTML("beforeend", `<tr><td></td><td class="empty" colspan="5">Empty folder</td></tr>`);
+  if (!ents.length) list.insertAdjacentHTML("beforeend", `<tr><td></td><td class="empty" colspan="5">${search ? (search.busy ? '<span class="spin"></span>Searching\u2026' : search.error ? "" : "Nothing found") : "Empty folder"}</td></tr>`);
   selUpdate();
 }
 async function guard(fn) { try { return await fn(); } catch (e) { alert(e.message); } }
-function go(p) { if (p !== cwd) selected.clear(); cwd = p; refresh(); }
+function go(p) {
+  dropSearch();
+  if (p !== cwd) selected.clear();
+  cwd = p; refresh();
+}
 $("home").onclick = (e) => { e.preventDefault(); go("/"); window.scrollTo(0, 0); };  // the logo: the top of the SD card
 function crumbs() {
   const c = $("crumbs"); c.innerHTML = "";
   const mk = (label, path) => { const a = document.createElement("a"); a.href = "#"; a.textContent = label; a.onclick = (ev) => { ev.preventDefault(); go(path); }; return a; };
   const root = srcOf(cwd);
   $("source").value = root.path;
+  $("search").placeholder = cwd === root.path ? (root.path === "/" ? "Search the SD card" : "Search " + root.name) : "Search this folder";
   c.append(mk("/", root.path));  // each source's top is its own "/"
   let acc = root.path === "/" ? "" : root.path;
   cwd.slice(acc.length).split("/").filter(Boolean).forEach((p, i) => {
@@ -822,9 +955,9 @@ function whyUnreadable(un) {
 // Asked before a transfer starts: start without them, or cancel. true = go.
 async function confirmInUse(items, verb) {  // verb: "download" or "copy"
   if (!items.length || !items[0].path.startsWith("/:")) return true;
-  const dir = items[0].path.slice(0, items[0].path.lastIndexOf("/")) || "/";
+  const { dir, names } = zipParts(items);
   let j;
-  try { j = await api("GET", "/api/check", { dir, names: items.map((e) => e.name).join("\n") }); }
+  try { j = await api("GET", "/api/check", { dir, names }); }
   catch (e) { return true; }  // the transfer itself says what is wrong
   const un = j.unreadable || [];
   if (!un.length) return true;
@@ -1068,11 +1201,21 @@ $("viewDlg").addEventListener("keydown", (e) => {
 
 // ---- Download selected: more than one item comes as one zip that the Switch
 // streams (folders kept, any size, saved straight to disk by the browser).
+// Items from different folders (search results) go in under the folder they
+// share, as paths: dir "/a", names "b/x.txt" and "c". An item inside a folder
+// that is also there is left to come in with the folder.
+function zipParts(items) {
+  items = items.filter((e) => !items.some((o) => o !== e && o.dir && e.path.startsWith(o.path + "/")));
+  let dir = parentDir(items[0].path);
+  while (!items.every((e) => e.path.startsWith(dir === "/" ? "/" : dir + "/"))) dir = parentDir(dir);
+  return { items, dir, names: items.map((e) => e.path.slice(dir === "/" ? 1 : dir.length + 1)).join("\n") };
+}
 async function downloadZip(items) {
-  const dir = items[0].path.slice(0, items[0].path.lastIndexOf("/")) || "/";
+  const parts = zipParts(items), dir = parts.dir;
+  items = parts.items;
   const name = (items.length === 1 ? items[0].name : "transfer") + ".zip";
   let z;
-  try { z = await api("GET", "/api/zip", { dir, names: items.map((e) => e.name).join("\n") }); }
+  try { z = await api("GET", "/api/zip", { dir, names: parts.names }); }
   catch (e) { alert("Couldn't make the zip: " + e.message); return; }
   const x = addXfer(name, z.size, false);
   const a = document.createElement("a"); a.href = `/zip/${z.token}/${encodeURIComponent(name)}`; a.download = name;

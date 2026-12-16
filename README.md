@@ -243,6 +243,17 @@ On the web page:
   under Transfers, and Cancel transfers stops it. When it's done it shows the
   checksum, ready to copy. Transfers never
   work out checksums, so they are just as fast either way.
+- **Search** (the box at the top) finds files and folders by name in the
+  folder you are in and every folder inside it. Plain text matches anywhere
+  in a name (`mario` finds `Mario Kart.nsp` and `super_mario.sav`), and `*`
+  and `?` work as wildcards; text in quotes (`"boot.dat"`) matches that exact
+  name only. Capitals don't matter. Each result shows the folder it is in;
+  **Open folder** goes there. Results can be ticked and downloaded, copied,
+  moved or deleted like any other items. While it runs, a turning ring and
+  a moving bar show it is still going, with how many folders it has looked
+  in, how many it has found so far and the seconds taken; **Stop search**
+  ends it. A search stops by itself after a minute, or after 2,000 results
+  (500 when the background plugin is serving).
 - Tick items (the box in the bar ticks the whole folder) to Copy to…, Move
   to… or Delete several at once. Copy to… and Move to… pick the destination by
   clicking through folders, no typing.
@@ -272,7 +283,9 @@ python3 sw2xfer.py --host <switch-ip> checksum /path/file   # SHA-256, printed l
 | `POST /api/mkdir?path=`, `/api/delete?path=[&recursive=1]`, `/api/rename?from=&to=` | rename/move never replaces |
 | `POST /api/copy?from=&to=` | background copy of a file or folder; progress at `GET /api/jobs` |
 | `POST /api/checksum?path=` | SHA-256 of a file, worked out in the background; `GET /api/jobs` gives progress and then `sha256` |
-| `GET /api/zip?dir=/x&names=a%0Ab` | prepares a zip of `dir/a` and `dir/b` (folders with everything in them); returns a token and the size |
+| `GET /api/search?path=/x&q=word[&exact=1]` | files and folders in `/x` and below whose name contains `word` (`*` and `?` are wildcards), or with `exact=1` is exactly `word`; case is ignored |
+| `GET /api/search?sid=page&progress=1` | how far that page's search has got: `running`, `folders` looked in, `found` so far |
+| `GET /api/zip?dir=/x&names=a%0Ab` | prepares a zip of `dir/a` and `dir/b` (folders with everything in them; a name may be a path under `dir`, like `a/b.txt`); returns a token and the size |
 | `GET /zip/<token>/<name>.zip` | that zip, built by the Switch as it is sent (stored, Zip64 past 4 GB, one connection, no ranges) |
 | `POST /api/login` (header `X-SW2-Password`, URL-encoded) | returns a 12-hour token and sets the `sw2t` cookie |
 | `POST /api/logout` | clears the cookie |

@@ -11,6 +11,8 @@
 //   GET  /api/zip?dir=/x&names=a%0Ab   prepares a zip of dir/a and dir/b (folders with everything in them):
 //                                  {"token","size","files","folders","bytes"}
 //   GET  /zip/<token>/<name>.zip   that zip, streamed (stored, Zip64 past 4 GB; one connection)
+//   GET  /api/search?path=/x&q=word[&exact=1]   names in /x and below: {"path","results":[{"path","dir","size",...}]}
+//   GET  /api/search?sid=page&progress=1         how far that page's search has got: {"running","folders","found"}
 //   GET  /api/speed?bytes=N        N zero bytes from memory (network test, no SD access)
 //   PUT  /api/speed                body read and dropped (network test, nothing written)
 //
@@ -37,6 +39,33 @@ extern const char* g_appVersion;
 namespace {
 
 std::string lower(std::string s) { for (auto& c : s) c = tolower((unsigned char)c); return s; }
+
+// Name search (GET /api/search). A name matches a pattern with * (any run of
+// characters) and ? (one character); case is ignored, as the SD card does.
+bool globMatch(const char* p, const char* s) {
+  const char *star = nullptr, *back = nullptr;
+  while (*s) {
+    if (*p == '*') { star = ++p; back = s; continue; }
+    if (*p && (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s))) { p++; s++; continue; }
+    if (!star) return false;
+    p = star; s = ++back;
+  }
+  while (*p == '*') p++;
+  return !*p;
+}
+// Each page (its "sid") has one search at a time: a new one, or an empty one
+// when the search is cleared, stops the one before it. The page asks how far
+// the running one has got (progress=1) to show it.
+struct SearchState { uint64_t gen = 0; size_t folders = 0, found = 0; bool running = false; };
+std::mutex g_searchMu;
+std::map<std::string, SearchState> g_searchGen;
+uint64_t g_searchNext = 0;
+#ifdef SW2_PLUGIN
+const size_t SEARCH_MAX_RESULTS = 500;  // the plugin's heap is small
+#else
+const size_t SEARCH_MAX_RESULTS = 2000;
+#endif
+const int SEARCH_MAX_SECONDS = 60;
 
 std::string urlDecode(const std::string& s) {
   std::string o;
@@ -511,6 +540,74 @@ struct HttpConn : Conn {
                (vfs::readOnly(path == "/" ? "/" + ents[i].name : path + "/" + ents[i].name) ? ",\"ro\":true" : "") + "}";
         }
         return jsonResponse(200, s + "]}", ka);
+      });
+      return;
+    }
+    // GET /api/search?path=/x&q=word[&exact=1][&sid=page]  files and folders in
+    // /x and everything under it whose name contains word (* and ? also work),
+    // or, with exact=1, is exactly word. Case is ignored.
+    if (method == "GET" && reqPath == "/api/search" && q("progress") == "1") {  // answered here: no SD access
+      drainBody();
+      SearchState st;
+      { std::lock_guard<std::mutex> lk(g_searchMu); auto it = g_searchGen.find(q("sid")); if (it != g_searchGen.end()) st = it->second; }
+      respond(200, "application/json", std::string("{\"ok\":true,\"running\":") + (st.running ? "true" : "false") + ",\"folders\":" + std::to_string(st.folders) +
+                                       ",\"found\":" + std::to_string(st.found) + "}");
+      return;
+    }
+    if (method == "GET" && reqPath == "/api/search") {
+      std::string path = vfs::resolve("/", q("path")), pat = q("q"), sid = q("sid");
+      const bool exact = q("exact") == "1";
+      uint64_t gen;
+      {
+        std::lock_guard<std::mutex> lk(g_searchMu);
+        if (g_searchGen.size() > 64) g_searchGen.clear();
+        SearchState& st = g_searchGen[sid];
+        st = SearchState();
+        st.gen = gen = ++g_searchNext;
+        st.running = !pat.empty();
+      }
+      drainBody();
+      async([path, pat, sid, exact, gen](bool ka) {
+        auto stale = [&] { std::lock_guard<std::mutex> lk(g_searchMu); auto it = g_searchGen.find(sid); return it == g_searchGen.end() || it->second.gen != gen; };
+        // Progress for the page, and "not running" once this search ends, however it ends.
+        auto note = [&](size_t folders, size_t found, bool running) {
+          std::lock_guard<std::mutex> lk(g_searchMu);
+          auto it = g_searchGen.find(sid);
+          if (it != g_searchGen.end() && it->second.gen == gen) { it->second.folders = folders; it->second.found = found; it->second.running = running; }
+        };
+        struct Done { std::function<void()> f; ~Done() { f(); } };
+        if (pat.empty()) return jsonResponse(200, "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"results\":[]}", ka);
+        const std::string glob = exact ? std::string() : "*" + pat + "*", want = lower(pat);
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::string> todo{path};
+        std::string s, err, stop;
+        size_t found = 0, folders = 0;
+        Done done{[&] { note(folders, found, false); }};
+        while (!todo.empty()) {
+          if (stale()) return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
+          if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(SEARCH_MAX_SECONDS)) { stop = "time"; break; }
+          std::string dir = todo.back(); todo.pop_back();
+          std::vector<vfs::Entry> ents;
+          if (!vfs::list(dir, ents, err)) {
+            if (dir == path) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
+            continue;  // a folder that can't be read is passed over
+          }
+          folders++;
+          for (auto& e : ents) {
+            std::string full = dir == "/" ? "/" + e.name : dir + "/" + e.name;
+            if (e.dir) todo.push_back(full);
+            if (!(exact ? lower(e.name) == want : globMatch(glob.c_str(), e.name.c_str()))) continue;
+            if (found == SEARCH_MAX_RESULTS) { stop = "results"; break; }
+            s += std::string(found++ ? "," : "") + "{\"path\":" + jsonStr(full) + ",\"dir\":" + (e.dir ? "true" : "false") + ",\"size\":" + std::to_string(e.size) +
+                 ",\"created\":" + std::to_string(e.created) + ",\"modified\":" + std::to_string(e.modified) + (vfs::readOnly(full) ? ",\"ro\":true" : "") + "}";
+          }
+          if (!stop.empty()) break;
+          note(folders, found, true);
+        }
+        logf("HTTP search for %s%s%s in %s: %zu found in %zu folder(s)%s", exact ? "\"" : "", pat.c_str(), exact ? "\"" : "", path.c_str(), found, folders,
+             stop.empty() ? "" : stop == "time" ? " (stopped: time limit)" : " (stopped: result limit)");
+        return jsonResponse(200, "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"folders\":" + std::to_string(folders) +
+                                 (stop.empty() ? "" : ",\"stopped\":\"" + stop + "\"") + ",\"results\":[" + s + "]}", ka);
       });
       return;
     }

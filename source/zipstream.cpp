@@ -221,7 +221,16 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
     return true;
   };
   for (auto& name : names) {
-    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) { err = "bad name: " + name; return nullptr; }
+    // A name may be a path under base ("a/b.txt", from search results): it is
+    // kept as that path in the zip.
+    bool bad = name.empty() || name[0] == '/' || name.back() == '/';
+    for (size_t i = 0; !bad && i <= name.size();) {
+      size_t e = name.find('/', i); if (e == std::string::npos) e = name.size();
+      std::string part = name.substr(i, e - i);
+      bad = part.empty() || part == "." || part == "..";
+      i = e + 1;
+    }
+    if (bad) { err = "bad name: " + name; return nullptr; }
     std::string path = join(base, name);
     int64_t size = 0;
     vfs::Kind k = vfs::stat(path, &size);
