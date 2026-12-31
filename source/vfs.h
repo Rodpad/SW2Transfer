@@ -48,6 +48,14 @@ enum Kind { NONE = 0, FILE_ = 1, DIR_ = 2 };
 Kind stat(const std::string& path, int64_t* size = nullptr);
 int64_t modifiedTime(const std::string& path);  // POSIX seconds, 0 if unknown
 bool list(const std::string& path, std::vector<Entry>& out, std::string& err);
+// The same a few entries at a time, for folders of any length. Holds the
+// folder open until it is destroyed.
+struct Lister {
+  virtual ~Lister() {}
+  // The next entries, in out (replaced). false: no more, or an error (err set).
+  virtual bool next(std::vector<Entry>& out, std::string& err) = 0;
+};
+std::shared_ptr<Lister> openList(const std::string& path, std::string& err);  // nullptr: err set
 bool mkdir(const std::string& path, std::string& err);
 bool mkdirs(const std::string& path);  // with parents; true if it exists afterwards
 bool removeFile(const std::string& path, std::string& err);

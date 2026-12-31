@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <fstream>
 #include <sstream>
+#include <unistd.h>
 #include <thread>
 
 std::string g_webPage, g_clientScript, g_favicon;
@@ -34,6 +35,23 @@ int main(int argc, char** argv) {
   // SW2T_RESTART_MS=n: stop and start the server every n ms (the plugin's
   // restart after a listening-socket failure), to test that path under load.
   int restartMs = getenv("SW2T_RESTART_MS") ? atoi(getenv("SW2T_RESTART_MS")) : 0;
+  // SW2T_SLEEP_MS=n: the console "sleeps" and "wakes" every n ms, with a burst
+  // of quick changes each time. SW2T_SLEEP_FILE=path: asleep while path exists.
+  int sleepMs = getenv("SW2T_SLEEP_MS") ? atoi(getenv("SW2T_SLEEP_MS")) : 0;
+  const char* sleepFile = getenv("SW2T_SLEEP_FILE");
+  std::thread([=] {
+    for (bool was = false; sleepMs || sleepFile;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs ? sleepMs : 50));
+      if (sleepMs) {
+        for (int i = 0; i < 101; i++) serverSleep(i % 2 == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+        for (int i = 0; i < 101; i++) serverSleep(i % 2 != 0);
+      } else {
+        bool now = access(sleepFile, F_OK) == 0;
+        if (now != was) serverSleep(was = now);
+      }
+    }
+  }).detach();
   for (int n = 0;; n++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(restartMs ? restartMs : 1000));
     vfs::reap(); transfersActive(5);

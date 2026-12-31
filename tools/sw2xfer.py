@@ -27,6 +27,7 @@ had started). For scripts: --overwrite-existing or --skip-existing.
 
 Options: --host <switch-ip> (shown on the Switch screen; or set SW2XFER_HOST), --port 6967,
 -n/--connections 8, --chunk 2M (fastest in tests: 8 connections, 2 MB chunks).
+A transfer uses at most 8 connections: more than 8 was slower in tests.
 """
 import argparse
 import collections
@@ -827,6 +828,9 @@ def cmd_bench(cl, a):
     cl.api("POST", "/api/delete", path=remote)
 
 
+MAX_CONNECTIONS = 8  # the most one transfer uses
+
+
 def main():
     p = argparse.ArgumentParser(description="Multi-connection transfers to SW2Transfer on the Switch 2.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
@@ -835,7 +839,7 @@ def main():
     p.add_argument("paths", nargs="*")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--port", type=int, default=6967)
-    p.add_argument("-n", "--connections", type=int, default=8)
+    p.add_argument("-n", "--connections", type=int, default=8, help="connections for a transfer, 1 to 8 (default 8)")
     p.add_argument("--chunk", type=parse_size, default=2 << 20)
     p.add_argument("-r", "--recursive", action="store_true")
     p.add_argument("--zip", action="store_true", help="download: everything as one zip (folders kept)")
@@ -844,8 +848,16 @@ def main():
     p.add_argument("--skip-existing", dest="on_exists", action="store_const", const="skip",
                    help="leave files that already exist at the destination (no question)")
     p.add_argument("--size", type=parse_size, default=256 << 20, help="bench file size")
-    p.add_argument("--levels", type=lambda s: [int(x) for x in s.split(",")], default=[1, 4, 8], help="bench connection counts")
+    p.add_argument("--levels", type=lambda s: [int(x) for x in s.split(",")], default=[1, 4, 8], help="bench connection counts, each 1 to 8")
     a = p.parse_args()
+    # More than 8 connections is slower, not faster: the Switch shares its transfer memory between them.
+    if not 1 <= a.connections <= MAX_CONNECTIONS:
+        n = min(max(a.connections, 1), MAX_CONNECTIONS)
+        print(f"A transfer uses 1 to {MAX_CONNECTIONS} connections, so this one will use {n} instead of {a.connections}.", file=sys.stderr)
+        a.connections = n
+    if any(not 1 <= n <= MAX_CONNECTIONS for n in a.levels):
+        print(f"A speed test uses 1 to {MAX_CONNECTIONS} connections, so the other levels will be left out.", file=sys.stderr)
+        a.levels = [n for n in a.levels if 1 <= n <= MAX_CONNECTIONS] or [MAX_CONNECTIONS]
     if not a.host:
         p.error("give the Switch's address with --host <switch-ip> (it is shown on the Switch screen), or set SW2XFER_HOST")
     cl = Client(a.host, a.port)

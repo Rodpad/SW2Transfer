@@ -1,6 +1,7 @@
 #include "net.h"
 #include "ops.h"
 #include "zipstream.h"
+#include <algorithm>
 #include <set>
 #include <new>
 #ifdef __SWITCH__
@@ -73,7 +74,8 @@ void logf(const char* fmt, ...) {
   char b[512];
   va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
   std::lock_guard<std::mutex> lk(logMu);
-  logLines.push_back(b);
+  // Never throws: it is called where running out of memory is being handled.
+  try { logLines.push_back(b); } catch (const std::bad_alloc&) { logLines.clear(); }
   while (logLines.size() > 200) logLines.pop_front();
   static const double t0 = nowSec();
   if (logFile) { fprintf(logFile, "[%8.1f] %s\n", nowSec() - t0, b); fflush(logFile); }  // seconds since start
@@ -95,12 +97,28 @@ const int MAX_CONNECTIONS = SW2_MAX_CONNECTIONS;
 std::atomic<bool> g_listenerBroken{false};
 std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_pauseRequested{false};
+Signal g_mainWake;
 std::atomic<int> g_ftpPort{0};
 std::string g_sockMode;
 double g_startedAt = 0;
 ScreenGrab g_screen;
 static std::mutex statMu;
 static std::vector<TransferRef> transfers;
+#ifdef SW2_PLUGIN
+static const size_t MAX_FINISHED = 200;  // finished transfers kept for the lists
+#else
+static const size_t MAX_FINISHED = 5000;
+#endif
+
+// Thousands of small files leave a finished transfer each: keep the newest.
+// (One not finished may just be between two chunks: kept.)
+static void forgetFinishedLocked(double t) {
+  auto over = [t](const TransferRef& x) { return x->conns <= 0 && ((x->total >= 0 && x->bytes >= x->total) || t - x->lastActive > 2.0); };
+  size_t done = std::count_if(transfers.begin(), transfers.end(), over);
+  if (done <= MAX_FINISHED) return;
+  size_t drop = done - MAX_FINISHED;
+  transfers.erase(std::remove_if(transfers.begin(), transfers.end(), [&](const TransferRef& x) { return drop && over(x) && drop--; }), transfers.end());
+}
 
 TransferRef transferAttach(const std::string& path, bool upload, int64_t total, const char* via) {
   std::lock_guard<std::mutex> lk(statMu);
@@ -116,6 +134,7 @@ TransferRef transferAttach(const std::string& path, bool upload, int64_t total, 
       return x;
     }
   }
+  if (transfers.size() > 2 * MAX_FINISHED) forgetFinishedLocked(t);
   static uint64_t nextId = 0;
   auto x = std::make_shared<Transfer>();
   x->id = ++nextId;
@@ -137,31 +156,41 @@ std::vector<TransferRef> transfersActive(double keepSec) {
     // Cancelled transfers stay listed longer so the cancel is seen.
     bool live = x->conns > 0 || t - x->lastActive < (x->cancelled ? std::max(keepSec, 30.0) : keepSec);
     if (live) { out.push_back(x); keep.push_back(x); }
-    else if (t - x->lastActive < 600) keep.push_back(x);  // kept for resuming counts
+    else if (t - x->lastActive < 30) keep.push_back(x);  // (another caller may still list it)
   }
   transfers.swap(keep);
+  forgetFinishedLocked(t);
   return out;
 }
 
 // ------------------------------------------------------------------ cancel
 std::atomic<int> g_cancelEpoch{0};
 static std::mutex idMu;
-static std::set<std::string> knownIds, cancelledIds;
+static std::map<std::string, uint64_t> knownIds;  // id: when it was last seen (a count)
+static std::set<std::string> cancelledIds;
+static uint64_t idSeq = 0;
+#ifdef SW2_PLUGIN
+static const size_t MAX_IDS = 512;  // every file sent has an id: only the latest matter
+#else
+static const size_t MAX_IDS = 4096;
+#endif
 
 bool xferIdAllowed(const std::string& id) {
   if (id.empty()) return true;
   std::lock_guard<std::mutex> lk(idMu);
   if (cancelledIds.count(id)) return false;
-  knownIds.insert(id);
+  knownIds[id] = ++idSeq;
+  if (knownIds.size() > MAX_IDS)  // forget the older half
+    for (auto it = knownIds.begin(); it != knownIds.end();) it = idSeq - it->second >= MAX_IDS / 2 ? knownIds.erase(it) : std::next(it);
   return true;
 }
 
 void cancelAll(const char* by) {
   {
     std::lock_guard<std::mutex> lk(idMu);
-    cancelledIds.insert(knownIds.begin(), knownIds.end());
+    if (cancelledIds.size() > MAX_IDS) cancelledIds.clear();  // (from earlier cancels)
+    for (auto& k : knownIds) cancelledIds.insert(k.first);
     knownIds.clear();
-    if (cancelledIds.size() > 10000) cancelledIds.clear();
   }
   logf("cancel: start (%s)", by);
   g_cancelEpoch++;
@@ -183,7 +212,7 @@ void cancelAll(const char* by) {
   // Deleting a file that still has an open handle (or a write in flight)
   // wedged the Switch's file system once, so wait until nothing holds it,
   // close it, and only then delete; if it stays busy, leave it.
-  logf("cancel: %d unfinished upload(s) to clean up", (int)partial.size());
+  logf("cancel: %d partly received file(s) to clean up", (int)partial.size());
   opsBackground([partial] {
     for (auto& x : partial) {
       logf("cleanup: waiting for %s", x->path.c_str());
@@ -192,15 +221,15 @@ void cancelAll(const char* by) {
         idle = x->conns <= 0 && !vfs::inUse(x->path);
         if (!idle) std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
-      if (!idle) { logf("left unfinished upload %s (still in use)", x->path.c_str()); continue; }
+      if (!idle) { logf("left partly received file %s (still in use)", x->path.c_str()); continue; }
       logf("cleanup: closing %s", x->path.c_str());
       vfs::release(x->path);  // flush + close the cached handle
       logf("cleanup: closed");
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
-      if (vfs::inUse(x->path)) { logf("left unfinished upload %s (reopened)", x->path.c_str()); continue; }
+      if (vfs::inUse(x->path)) { logf("left partly received file %s (reopened)", x->path.c_str()); continue; }
       std::string err;
-      if (vfs::removeFile(x->path, err)) logf("removed unfinished upload %s", x->path.c_str());
-      else logf("could not remove unfinished upload %s: %s", x->path.c_str(), err.c_str());
+      if (vfs::removeFile(x->path, err)) logf("removed partly received file %s", x->path.c_str());
+      else logf("could not remove partly received file %s: %s", x->path.c_str(), err.c_str());
     }
   });
 }
@@ -307,24 +336,40 @@ static std::shared_ptr<Buf> newBuf() {
     return b;
   } catch (const std::bad_alloc&) { return nullptr; }
 }
-static bool bufAvailable() {
-  std::lock_guard<std::mutex> lk(poolMu);
-  return !bufPool.empty() || g_bufLive < g_bufCap;
-}
-// nullptr: none free now (try again later).
-static std::shared_ptr<Buf> takeBuf() {
-  {
-    std::lock_guard<std::mutex> lk(poolMu);
-    if (!bufPool.empty()) { auto b = bufPool.back(); bufPool.pop_back(); return b; }
-    if (g_bufLive >= g_bufCap) return nullptr;
+// The plugin has fewer buffers than transfers, shared. A pump that holds none
+// gets one in the order they asked (bufWaiters), and one that has some gets
+// more (up to NBUF) only while nobody waits. A pump whose client has stopped
+// gives its buffers up when others wait (Pump::yieldStalled). So one transfer
+// on its own reads and writes ahead, and none can keep the rest from moving.
+static std::vector<const Pump*> bufWaiters;        // under poolMu, longest waiting first
+static std::vector<std::shared_ptr<Buf>> bufBusy;  // (plugin) given back while an SD job still used them
+static int spareLocked() {
+  for (size_t i = 0; i < bufBusy.size();) {
+    auto& b = bufBusy[i];
+    if (!b->job->done.load(std::memory_order_acquire)) { i++; continue; }
+    b->job.reset(); b->len = b->pos = 0; b->state = Buf::EMPTY;
+    b->crcs.clear(); b->err.clear(); b->posted = false;
+    bufPool.push_back(b);
+    bufBusy.erase(bufBusy.begin() + i);
   }
-  static double lastSaid = 0;
-  auto b = newBuf();
-  if (!b && nowSec() - lastSaid > 60) { lastSaid = nowSec(); logf("out of memory for a 1 MB buffer (%s); transfers wait for one", memoryReport().c_str()); }
-  return b;
+  return (int)bufPool.size() + (g_bufCap - g_bufLive);
+}
+static bool extraAvailable() {
+  std::lock_guard<std::mutex> lk(poolMu);
+  return spareLocked() > (int)bufWaiters.size();
+}
+static bool othersWait(const Pump* me) {
+  std::lock_guard<std::mutex> lk(poolMu);
+  return bufWaiters.size() > (std::find(bufWaiters.begin(), bufWaiters.end(), me) != bufWaiters.end() ? 1u : 0u);
 }
 static void giveBuf(std::shared_ptr<Buf> b) {
-  if (b->job && !b->job->done) return;  // still owned by a disk job; let it go
+  if (b->job && !b->job->done) {  // still owned by a disk job
+#ifdef SW2_PLUGIN
+    std::lock_guard<std::mutex> lk(poolMu);
+    bufBusy.push_back(b);  // back in the pool once the job is done
+#endif
+    return;  // (the app: let it go)
+  }
   b->job.reset(); b->len = b->pos = 0; b->state = Buf::EMPTY;
   b->crcs.clear(); b->err.clear(); b->posted = false;
   std::lock_guard<std::mutex> lk(poolMu);
@@ -335,46 +380,126 @@ static void giveBuf(std::shared_ptr<Buf> b) {
 #endif
 }
 #ifdef SW2_PLUGIN
-// All the buffers the connections can use at once (MAX_CONNECTIONS x NBUF),
-// leaving RESERVE of the heap for everything else; fewer if the heap is short.
+// SW2_POOL_MAX buffers, leaving RESERVE of the heap for everything else
+// (thread stacks, requests, folder listings); fewer if the heap is short.
 static void bufPreallocate() {
-  static const size_t RESERVE = 6u << 20;
-  void* keep = malloc(RESERVE);  // held while allocating, so the buffers can't take it
+  static const size_t RESERVE = 1536u << 10;
   std::lock_guard<std::mutex> lk(poolMu);
-  if (!bufPool.empty() || g_bufLive) return;
-#ifdef SW2_BUF_WANT
-  int want = SW2_BUF_WANT;  // (tests)
-#else
-  int want = MAX_CONNECTIONS * NBUF;
-#endif
+  if (!bufPool.empty() || g_bufLive) return;  // (serving again after a pause: they are still there)
+  void* keep = malloc(RESERVE);  // held while allocating, so the buffers can't take it
+  const int want = SW2_POOL_MAX;
+  bufPool.reserve(want); bufBusy.reserve(want); bufWaiters.reserve(MAX_CONNECTIONS + 2);  // giving a buffer back never allocates
   while (keep && g_bufLive < want) { auto b = newBuf(); if (!b) break; bufPool.push_back(b); }
   free(keep);
   g_bufCap = std::max(1, (int)g_bufLive);
-  logf("buffers: %d of %d (1 MB each), %s", (int)g_bufLive, want, memoryReport().c_str());
+  logf("buffers: %d of %d (%d KB each), %s", (int)g_bufLive, want, CHUNK >> 10, memoryReport().c_str());
 }
 #endif
-std::string memoryReport() {
+#if defined(__SWITCH__) && defined(SW2_PLUGIN)
+extern "C" char* fake_heap_end;
+extern "C" void* sbrk(ptrdiff_t);
+static size_t heapFree() { return (size_t)mallinfo().fordblks + (size_t)(fake_heap_end - (char*)sbrk(0)); }
+void heapGuard(size_t need) {
+  static const size_t KEEP = 384u << 10;  // for requests, logs and replies
+  if (heapFree() >= need + KEEP) return;
+  zipstream::reap(5);  // a zip prepared but not being fetched can go first
+  if (heapFree() < need + KEEP) throw std::bad_alloc();
+}
+#else
+void heapGuard(size_t) {}
+#endif
+std::string socketReport();
+std::string memoryReport() try {
   char b[160];
 #ifndef __SWITCH__
   snprintf(b, sizeof b, "%d buffer(s)", (int)g_bufLive);
   return b;
 #else
   struct mallinfo mi = mallinfo();
-  snprintf(b, sizeof b, "heap %d KB in use, %d KB free in %d piece(s), %d buffer(s)", (int)(mi.uordblks >> 10),
-           (int)(mi.fordblks >> 10), (int)mi.ordblks, (int)g_bufLive);
-  return b;
+#ifdef SW2_PLUGIN
+  const size_t fr = heapFree();
+#else
+  const size_t fr = mi.fordblks;
 #endif
+  snprintf(b, sizeof b, "heap %d KB in use, %d KB free in %d piece(s), %d buffer(s)", (int)(mi.uordblks >> 10),
+           (int)(fr >> 10), (int)mi.ordblks, (int)g_bufLive);
+  return b + socketReport();
+#endif
+} catch (const std::bad_alloc&) { return "heap full"; }  // (short: no allocation)
+
+static void submitWrite(const std::shared_ptr<Buf>& b, const vfs::FileRef& f);
+void Pump::stopWaiting() {
+  if (!waiting) return;
+  std::lock_guard<std::mutex> lk(poolMu);
+  bufWaiters.erase(std::remove(bufWaiters.begin(), bufWaiters.end(), this), bufWaiters.end());
+  waiting = false;
+}
+// nullptr: none for us now. If q is empty we are then in line (waiting), and
+// tick() asks again.
+std::shared_ptr<Buf> Pump::take() {
+  {
+    std::lock_guard<std::mutex> lk(poolMu);
+    const int spare = spareLocked();
+    if (!q.empty()) {
+      if (spare <= (int)bufWaiters.size()) return nullptr;
+    } else {
+      if (!waiting) { bufWaiters.push_back(this); waiting = true; }
+      if (std::find(bufWaiters.begin(), bufWaiters.end(), this) - bufWaiters.begin() >= spare) return nullptr;
+    }
+    std::shared_ptr<Buf> b;
+    if (!bufPool.empty()) { b = bufPool.back(); bufPool.pop_back(); }
+    else b = newBuf();
+    if (b) {
+      if (waiting) { bufWaiters.erase(std::remove(bufWaiters.begin(), bufWaiters.end(), this), bufWaiters.end()); waiting = false; }
+      lastGo = nowSec();
+      return b;
+    }
+  }
+  static std::atomic<double> lastSaid{0};
+  if (nowSec() - lastSaid > 60) { lastSaid = nowSec(); logf("out of memory for a transfer buffer (%s); transfers wait for one", memoryReport().c_str()); }
+  return nullptr;
+}
+void Pump::drop(bool front) {  // q's first or last buffer, given back
+  auto b = front ? q.front() : q.back();
+  if (front) q.pop_front(); else q.pop_back();
+  giveBuf(b);
+}
+// Nothing moved for a second and others wait for a buffer: let them have ours.
+void Pump::yieldStalled() {
+  if (q.empty() || nowSec() - lastGo < 1.0 || !othersWait(this)) return;
+  if (mode == RECV_FILE) {
+    // What has come so far is written now (it may be less than a full buffer).
+    if (q.back()->state != Buf::FILLING) return;
+    if (q.back()->len) submitWrite(q.back(), file); else drop(false);
+  } else if (mode == SEND_FILE || mode == SEND_ZIP) {
+    // Data read ahead is dropped and read again later. (Not a zip's first
+    // buffer: its CRCs have been counted.)
+    if (busy()) return;
+    const bool keep = q.front()->posted;
+    while (q.size() > (keep ? 1u : 0u)) {
+      auto& b = q.back();
+      const int64_t at = b->fileOff + (int64_t)b->pos;
+      remaining += nextOff - at; nextOff = at;
+      srcEnd = false;
+      drop(false);
+    }
+    if (q.empty()) parked = true;  // until the client reads again
+  }
 }
 
 void Pump::reset() {
+  boostIdle();
+  stopWaiting();
   for (auto& b : q) giveBuf(b);
   q.clear();
+  parked = false; gen.reset(); genJob.reset(); genOut.reset(); lastGo = nowSec();
   if (stat) { transferDetach(stat); stat.reset(); }
   file.reset(); zip.reset();
   mem.clear(); memPos = 0;
   mode = NONE; nextOff = 0; remaining = -1; srcEnd = false; failed = false; error.clear(); moved = 0;
 }
 void Pump::sendMem(std::string s) { reset(); mode = SEND_MEM; mem = std::move(s); srcEnd = true; }
+void Pump::sendGen(Gen g) { reset(); mode = SEND_GEN; gen = std::make_shared<Gen>(std::move(g)); tick(); }
 void Pump::sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st) {
   reset(); mode = SEND_FILE; file = f; stat = st; nextOff = off;
   if (len < 0) { int64_t s = vfs::size(f.get()); len = s > off ? s - off : 0; }
@@ -389,20 +514,28 @@ void Pump::sendZip(std::shared_ptr<zipstream::Stream> z, TransferRef st) {
 void Pump::recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre, size_t preLen) {
   reset(); mode = RECV_FILE; file = f; stat = st; nextOff = off; remaining = len; srcEnd = len == 0;
   if (pre && preLen && !srcEnd) {
-    auto b = takeBuf();
-    if (!b) { failed = true; error = "no buffer free (out of memory)"; return; }
-    b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0;
-    q.push_back(b);
     size_t n = std::min<size_t>(preLen, CHUNK);
     if (remaining >= 0 && (int64_t)n > remaining) n = (size_t)remaining;
-    memcpy(b->data.data(), pre, n);
-    b->len = n; nextOff += n; moved += n;
-    if (remaining >= 0) remaining -= n;
-    if (stat) stat->bytes += n;
-    g_bytesUp += n;
-    if (remaining == 0) srcEnd = true;
+    mem.assign(pre, n);
+    takePre();
   }
   tick();
+}
+// The start of an upload that came with its request. If no buffer is free, it
+// waits in mem (nothing more is read) and each tick tries again.
+void Pump::takePre() {
+  auto b = take();
+  if (!b) return;
+  size_t n = mem.size();
+  b->state = Buf::FILLING; b->fileOff = nextOff;
+  memcpy(b->data.data(), mem.data(), n);
+  b->len = n; nextOff += n; moved += n;
+  std::string().swap(mem);
+  q.push_back(b);
+  if (remaining >= 0) remaining -= n;
+  if (stat) stat->bytes += n;
+  g_bytesUp += n;
+  if (remaining == 0) srcEnd = true;
 }
 
 static void submitWrite(const std::shared_ptr<Buf>& b, const vfs::FileRef& f) {
@@ -418,13 +551,13 @@ void Pump::tick() {
         if (b->result < 0) { failed = true; error = "read failed"; }
         else {
           if ((int64_t)b->result < (int64_t)b->len) srcEnd = true;  // file shorter than expected
-          b->len = (size_t)b->result; b->pos = 0; b->state = Buf::FULL;
+          b->len = (size_t)b->result; b->pos = 0; b->state = Buf::FULL; lastGo = nowSec();
         }
       }
     }
-    while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { giveBuf(q.front()); q.pop_front(); }
-    while (!failed && !srcEnd && remaining > 0 && q.size() < NBUF) {
-      auto b = takeBuf();
+    while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { drop(true); }
+    while (!failed && !srcEnd && !parked && remaining > 0 && q.size() < NBUF) {
+      auto b = take();
       if (!b) break;  // none free: the next tick tries again
       size_t n = (size_t)std::min<int64_t>(CHUNK, remaining);
       b->fileOff = nextOff; b->len = n; b->state = Buf::DISK;
@@ -438,18 +571,18 @@ void Pump::tick() {
     for (auto& b : q) {
       if (b->state == Buf::DISK && b->job->done.load(std::memory_order_acquire)) {
         if (b->result < 0) { failed = true; error = b->err; }
-        else { b->pos = 0; b->state = Buf::FULL; }
+        else { b->pos = 0; b->state = Buf::FULL; lastGo = nowSec(); }
       }
     }
-    // CRCs are filled in strictly in stream order, before a buffer is sent.
-    for (auto& b : q) {
-      if (b->state != Buf::FULL) break;
-      if (!b->posted) { zip->post(b->fileOff, b->data.data(), b->len, b->crcs); b->posted = true; }
-    }
-    while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { giveBuf(q.front()); q.pop_front(); }
-    // Twice the usual read-ahead: a buffer may hold many small files.
-    while (!failed && !srcEnd && remaining > 0 && q.size() < 2 * NBUF) {
-      auto b = takeBuf();
+    while (!q.empty() && q.front()->state == Buf::FULL && q.front()->pos >= q.front()->len) { drop(true); }
+    // More read-ahead than usual: a buffer may hold many small files.
+#ifdef SW2_PLUGIN
+    const size_t ZIP_NBUF = NBUF + 1;
+#else
+    const size_t ZIP_NBUF = 2 * NBUF;
+#endif
+    while (!failed && !srcEnd && !parked && remaining > 0 && q.size() < ZIP_NBUF) {
+      auto b = take();
       if (!b) break;
       size_t n = (size_t)std::min<int64_t>(CHUNK, remaining);
       b->fileOff = nextOff; b->len = n; b->state = Buf::DISK; b->posted = false;
@@ -461,41 +594,63 @@ void Pump::tick() {
       nextOff += n; remaining -= n;
       if (remaining == 0) srcEnd = true;
     }
+    // CRCs are filled in strictly in stream order, just before a buffer is sent.
+    if (!q.empty() && q.front()->state == Buf::FULL && !q.front()->posted) {
+      zip->post(q.front()->fileOff, q.front()->data.data(), q.front()->len, q.front()->crcs); q.front()->posted = true;
+    }
   } else if (mode == RECV_FILE) {
+    if (!mem.empty()) { takePre(); if (!mem.empty()) return; }
     // A filling buffer becomes a write when full or when the source ended.
     if (!q.empty() && q.back()->state == Buf::FILLING && (q.back()->len == CHUNK || srcEnd)) {
       if (q.back()->len) submitWrite(q.back(), file);
-      else { giveBuf(q.back()); q.pop_back(); }
+      else { drop(false); }
     }
     while (!q.empty() && q.front()->state == Buf::DISK && q.front()->job->done.load(std::memory_order_acquire)) {
       if (q.front()->result < 0) { failed = true; error = "write failed (card full?)"; }
-      giveBuf(q.front()); q.pop_front();
+      drop(true);
+    }
+    // Its turn for a buffer has come (it asked when there was data to read).
+    if (waiting && !srcEnd && !failed) {
+      if (auto b = take()) { b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0; q.push_back(b); }
+    }
+  } else if (mode == SEND_GEN) {
+    if (genJob && genJob->done.load(std::memory_order_acquire)) {
+      if (genOut->failed) { failed = true; error = "out of memory"; }
+      else { mem = std::move(genOut->s); memPos = 0; srcEnd = !genOut->more; }
+      genJob.reset(); genOut.reset();
+    }
+    if (!genJob && !failed && !srcEnd && memPos >= mem.size()) {
+      auto o = genOut = std::make_shared<GenOut>(); auto g = gen;
+      genJob = diskSubmit([o, g] { try { o->more = (*g)(o->s); } catch (const std::bad_alloc&) { o->failed = true; } });
     }
   }
+  yieldStalled();
 }
 
 short Pump::events() const {
   if (failed) return 0;
   switch (mode) {
-    case SEND_MEM: return memPos < mem.size() ? POLLOUT : 0;
-    case SEND_FILE: return (!q.empty() && q.front()->state == Buf::FULL) ? POLLOUT : 0;
-    case SEND_ZIP: return (!q.empty() && q.front()->state == Buf::FULL && q.front()->posted) ? POLLOUT : 0;
+    case SEND_MEM: case SEND_GEN: return memPos < mem.size() ? POLLOUT : 0;
+    case SEND_FILE: return parked || (!q.empty() && q.front()->state == Buf::FULL) ? POLLOUT : 0;
+    case SEND_ZIP: return parked || (!q.empty() && q.front()->state == Buf::FULL && q.front()->posted) ? POLLOUT : 0;
     case RECV_FILE:
-      if (srcEnd) return 0;
+      if (srcEnd || !mem.empty()) return 0;
       if (!q.empty() && q.back()->state == Buf::FILLING) return POLLIN;
-      return q.size() < NBUF && bufAvailable() ? POLLIN : 0;
+      if (waiting) return 0;  // in line for a buffer
+      return q.empty() || (q.size() < NBUF && extraAvailable()) ? POLLIN : 0;
     default: return 0;
   }
 }
 
 void Pump::onReadable(int fd) {
-  if (mode != RECV_FILE || srcEnd || failed) return;
+  if (stat) boost(fd);
+  if (mode != RECV_FILE || srcEnd || failed || waiting || !mem.empty()) return;
   for (int round = 0; round < 8; round++) {
     std::shared_ptr<Buf> b;
     if (!q.empty() && q.back()->state == Buf::FILLING) b = q.back();
     else if (q.size() < NBUF) {
-      b = takeBuf();
-      if (!b) return;  // none free: wait (events() stops asking until there is one)
+      b = take();
+      if (!b) return;  // none free: in line now, or (with writes going) until there is a spare one
       b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0; q.push_back(b);
     }
     else return;
@@ -505,7 +660,8 @@ void Pump::onReadable(int fd) {
     if (n > 0) {
       b->len += n; nextOff += n; moved += n;
       if (remaining >= 0) remaining -= n;
-      if (stat) { stat->bytes += n; stat->lastActive = nowSec(); }
+      lastGo = nowSec();
+      if (stat) { stat->bytes += n; stat->lastActive = lastGo; }
       g_bytesUp += n;
       if (remaining == 0) srcEnd = true;
       if (b->len == CHUNK || srcEnd) { if (b->len) submitWrite(b, file); }
@@ -514,52 +670,58 @@ void Pump::onReadable(int fd) {
     } else if (n == 0) {
       srcEnd = true;
       if (remaining > 0) { failed = true; error = "connection closed early"; }
-      if (b->len) submitWrite(b, file); else { giveBuf(b); q.pop_back(); }
+      if (b->len) submitWrite(b, file); else { drop(false); }
       return;
     } else {
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
       failed = true; error = std::string("receive: ") + strerror(errno);
-      if (b->len) submitWrite(b, file); else { giveBuf(b); q.pop_back(); }
+      if (b->len) submitWrite(b, file); else { drop(false); }
       return;
     }
   }
 }
 
 void Pump::onWritable(int fd) {
+  if (stat) boost(fd);
   if (failed) return;
-  if (mode == SEND_MEM) {
+  if (mode == SEND_MEM || mode == SEND_GEN) {
     while (memPos < mem.size()) {
       ssize_t n = send(fd, mem.data() + memPos, mem.size() - memPos, 0);
-      if (n > 0) { memPos += n; g_bytesDown += n; continue; }
+      if (n > 0) { memPos += n; moved += n; g_bytesDown += n; continue; }
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
       failed = true; error = "connection lost"; return;
     }
+    if (mode == SEND_GEN) tick();  // the next piece
     return;
   }
   if (mode != SEND_FILE && mode != SEND_ZIP) return;
+  if (parked) { parked = false; lastGo = nowSec(); tick(); return; }  // it reads again: back in line
   while (!q.empty() && q.front()->state == Buf::FULL && (mode == SEND_FILE || q.front()->posted)) {
     auto& b = q.front();
     if (b->pos < b->len) {
       ssize_t n = send(fd, b->data.data() + b->pos, b->len - b->pos, 0);
       if (n > 0) {
         b->pos += n; moved += n; g_bytesDown += n;
-        if (stat) { stat->bytes += n; stat->lastActive = nowSec(); }
+        lastGo = nowSec();
+        if (stat) { stat->bytes += n; stat->lastActive = lastGo; }
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         return;
       } else { failed = true; error = "connection lost"; return; }
     }
-    if (b->pos >= b->len) { giveBuf(b); q.pop_front(); tick(); }
+    if (b->pos >= b->len) { drop(true); tick(); }
   }
 }
 
 bool Pump::busy() const {
+  if (genJob) return true;
   for (auto& b : q) if (b->state == Buf::DISK) return true;
   return false;
 }
 bool Pump::finished() const {
   if (mode == NONE) return true;
   if (mode == SEND_MEM) return memPos >= mem.size();
-  return srcEnd && q.empty();
+  if (mode == SEND_GEN) return srcEnd && !genJob && memPos >= mem.size();
+  return srcEnd && q.empty() && (mode != RECV_FILE || mem.empty());
 }
 
 // ------------------------------------------------------------------ sockets
@@ -569,12 +731,80 @@ bool setNonBlocking(int fd) {
   int fl = fcntl(fd, F_GETFL, 0);
   return fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
+// Socket buffers come out of one small pool (see the plugin's initSockets), so
+// every socket gets a fixed SW2_SOCK_BUF, and only the first SW2_SOCK_BIG_MAX
+// running transfers get SW2_SOCK_BUF_BIG: one connection alone needs the larger
+// window for full speed, several together do not. 0 leaves the system's sizes.
+#ifndef SW2_SOCK_BUF
+#define SW2_SOCK_BUF 0
+#endif
+#ifndef SW2_SOCK_BUF_BIG
+#define SW2_SOCK_BUF_BIG 0
+#endif
+#ifndef SW2_SOCK_BIG_MAX
+#define SW2_SOCK_BIG_MAX 2
+#endif
+#ifndef SW2_SOCK_BIG_ALIVE
+#define SW2_SOCK_BIG_ALIVE 4
+#endif
+static std::atomic<int> g_bigSockets{0}, g_bigAlive{0}, g_bigRefused{0};
+static bool setSockBuf(int fd, int bytes) {
+  if (bytes <= 0) return true;
+  bool a = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof bytes) == 0;
+  bool b = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes) == 0;
+  return a && b;
+}
+std::string socketReport() try {
+  if (!SW2_SOCK_BUF_BIG) return "";
+  char b[96];
+  snprintf(b, sizeof b, ", %d large socket(s) in use, %d open, %d refused", (int)g_bigSockets, (int)g_bigAlive, (int)g_bigRefused);
+  return b;
+} catch (const std::bad_alloc&) { return ""; }
+// A socket is made larger once, at its first transfer, and is never made
+// smaller again: after sizes went back and forth on sockets in use, downloads
+// on the Switch stayed slow. SW2_SOCK_BIG_MAX transfers have a place at a time;
+// a connection idle for 3 s gives its place up but stays large until it closes
+// (http.cpp closes it sooner), and at most SW2_SOCK_BIG_ALIVE are large at all.
+void Pump::boost(int fd) {
+  boostIdleSince = 0;
+  if (boostFd >= 0 || boostTried || !SW2_SOCK_BUF_BIG) return;
+  if (g_bigSockets.load() >= SW2_SOCK_BIG_MAX || g_bigAlive.load() >= SW2_SOCK_BIG_ALIVE) return;  // asks again later
+  if (g_bigSockets.fetch_add(1) >= SW2_SOCK_BIG_MAX) { g_bigSockets--; return; }
+  if (g_bigAlive.fetch_add(1) >= SW2_SOCK_BIG_ALIVE) { g_bigAlive--; g_bigSockets--; return; }
+  boostTried = true;
+  bool ok = setSockBuf(fd, SW2_SOCK_BUF_BIG);
+  int err = errno;
+  static std::atomic<int> told{0};
+  if (told++ < 60) {  // enough to see whether it still works after many transfers
+    int s = 0, r = 0; socklen_t l = sizeof s;
+    getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &s, &l); l = sizeof r;
+    getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &r, &l);
+    logf("socket buffers: asked for %d KB, %s, now send %d KB, receive %d KB (%d in use, %d open)", SW2_SOCK_BUF_BIG / 1024,
+         ok ? "accepted" : strerror(err), s / 1024, r / 1024, (int)g_bigSockets, (int)g_bigAlive);
+  }
+  if (!ok) { g_bigSockets--; g_bigAlive--; g_bigRefused++; return; }
+  boostFd = fd; boostLarge = true;
+}
+// The transfer is over: the socket keeps its place for the next request.
+void Pump::boostIdle() { if (boostFd >= 0 && boostIdleSince == 0) boostIdleSince = nowSec(); }
+// Called now and then: an idle connection gives its place up, for good.
+void Pump::boostTick() {
+  if (boostFd < 0 || boostIdleSince == 0 || nowSec() - boostIdleSince < 3) return;
+  boostFd = -1; g_bigSockets--;
+}
+// The socket closes, or the Pump goes away.
+void Pump::boostClosed() {
+  if (boostFd >= 0) { boostFd = -1; g_bigSockets--; }
+  if (boostLarge) { boostLarge = false; g_bigAlive--; }
+  boostTried = false; boostIdleSince = 0;
+}
 void tuneSocket(int fd) {
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 #ifdef SO_NOSIGPIPE
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+  setSockBuf(fd, SW2_SOCK_BUF);
 }
 int listenOn(int port, std::string& err) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -603,13 +833,37 @@ struct NetThread {
   std::vector<Conn*> incoming;
   SysThread th;
   std::atomic<double> beat{0};  // last time round the loop (the watchdog's sign of life)
+  std::atomic<bool> resting{false};  // waiting for work or for the console to wake: no sign of life expected
+  Signal wake;                  // while it has nothing to poll: a connection was added, or it has to look around
   int liveNow = 0;              // connections it holds, listeners not counted (under mu)
-  void add(Conn* c) { std::lock_guard<std::mutex> lk(mu); incoming.push_back(c); }
+  NetThread() { incoming.reserve(MAX_CONNECTIONS + 2); }
+  void add(Conn* c) { { std::lock_guard<std::mutex> lk(mu); incoming.push_back(c); } wake.set(); }
 };
 static std::vector<NetThread*> threads;
 static std::atomic<int> g_reportReq{0}, g_dropReq{0};  // the watchdog asks; each network thread does it on its next loop
 static std::atomic<bool> netQuit{false};
 static std::atomic<unsigned> rr{0};
+static Signal watchdogWake;
+
+// ------------------------------------------------------------------ console sleep
+std::atomic<bool> g_asleep{false};
+static std::mutex sleepMu;
+static std::condition_variable sleepCv;  // the console woke, or the server stops
+void serverSleep(bool asleep) {
+  { std::lock_guard<std::mutex> lk(sleepMu); g_asleep = asleep; }
+  if (!asleep) sleepCv.notify_all();
+  g_mainWake.set();
+}
+// Stands still while the console sleeps, unless quit is set.
+static void waitWhileAsleep(const std::atomic<bool>& quit) {
+  if (!g_asleep) return;
+  std::unique_lock<std::mutex> lk(sleepMu);
+  sleepCv.wait(lk, [&] { return !g_asleep || quit; });
+}
+static void quitSleepers(std::atomic<bool>& quit) {
+  { std::lock_guard<std::mutex> lk(sleepMu); quit = true; }
+  sleepCv.notify_all();
+}
 
 struct Listener : Conn {
   ConnFactory make;
@@ -634,10 +888,12 @@ struct Listener : Conn {
   }
   void adopt(int c) {
     setNonBlocking(c); tuneSocket(c);
-    Conn* conn = make(c);
+    Conn* conn = nullptr;
+    try { conn = make(c); } catch (const std::bad_alloc&) {}  // no memory: only this client is turned away
     if (!conn) { close(c); return; }
-    g_connections++;
+    const bool first = g_connections++ == 0;
     threads[rr++ % threads.size()]->add(conn);
+    if (first) { watchdogWake.set(); g_mainWake.set(); }  // both rest while nobody is connected
   }
   // poll can report an error on a listening socket that still works (seen on
   // the console when another app starts or exits). Check before acting, and
@@ -670,13 +926,28 @@ struct Listener : Conn {
   }
 };
 
+// With no clients, nothing is checked at intervals: the thread with the
+// listening sockets waits in poll, which a new connection ends at once, and
+// the others wait to be given a connection. The limits are only for what poll
+// can't see (a request to stop, the console going to sleep).
+static const int LISTEN_WAIT_MS = 1000, REST_WAIT_MS = 60000;
+
 static void netLoop(NetThread* t, int index) {
   PSTEP("network thread %d running", index);
   pinThread(index);
   std::vector<pollfd> pfds;
   std::vector<int> counts;
+  pfds.reserve(4 * (MAX_CONNECTIONS + 2)); counts.reserve(MAX_CONNECTIONS + 2);  // no allocations outside the try below
+  { std::lock_guard<std::mutex> lk(t->mu); t->conns.reserve(MAX_CONNECTIONS + 2); }
   int reportSeen = g_reportReq, dropSeen = g_dropReq;
   while (!netQuit) {
+    if (g_asleep) {
+      t->resting = true;
+      waitWhileAsleep(netQuit);
+      t->beat = nowSec();
+      t->resting = false;
+      continue;
+    }
     t->beat = nowSec();
     {
       std::lock_guard<std::mutex> lk(t->mu);
@@ -686,22 +957,32 @@ static void netLoop(NetThread* t, int index) {
     if (g_reportReq != reportSeen) {
       reportSeen = g_reportReq;
       logf("  network thread %d: %d connection(s)", index, (int)t->conns.size());
-      for (auto& c : t->conns) logf("    %s", c->describe().c_str());
+      try { for (auto& c : t->conns) logf("    %s", c->describe().c_str()); } catch (const std::bad_alloc&) {}
     }
     if (g_dropReq != dropSeen) {
       dropSeen = g_dropReq;
       for (auto& c : t->conns) if (!dynamic_cast<Listener*>(c.get())) c->dead = true;  // removed below, as any closed one
     }
     pfds.clear(); counts.clear();
-    bool anyBusy = false;
+    bool anyBusy = false, onlyListening = true;
     for (auto& c : t->conns) {
+      if (c->fd < 0 || !dynamic_cast<Listener*>(c.get())) onlyListening = false;
       pollfd tmp[4];
       int n = c->pollfds(tmp);
       counts.push_back(n);
       for (int i = 0; i < n; i++) { tmp[i].revents = 0; pfds.push_back(tmp[i]); }
       if (c->busy()) anyBusy = true;
     }
-    int timeout = anyBusy ? 1 : 20;
+    if (t->conns.empty()) {
+      t->resting = true;
+      t->wake.wait(REST_WAIT_MS);
+      t->beat = nowSec();
+      t->resting = false;
+      continue;
+    }
+    // (At the connection cap the listeners are not polled for connections:
+    // look again soon whether there is room.)
+    int timeout = anyBusy ? 1 : onlyListening && g_connections < MAX_CONNECTIONS ? LISTEN_WAIT_MS : 20;
     if (pfds.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
     else poll(pfds.data(), pfds.size(), timeout);
     size_t k = 0;
@@ -711,9 +992,12 @@ static void netLoop(NetThread* t, int index) {
         if (counts[i]) c->handle(&pfds[k], counts[i]);
         if (!c->dead) c->tick();
       } catch (const std::bad_alloc&) {
-        // Out of memory: close this connection, keep the server.
-        c->dead = true;
-        logf("out of memory: closed a connection (%s)", memoryReport().c_str());
+        // Out of memory: close this connection, keep the server (and its
+        // listening sockets: without them nobody could connect again).
+        if (!dynamic_cast<Listener*>(c)) {
+          c->dead = true;
+          logf("out of memory: closed a connection (%s)", memoryReport().c_str());
+        }
       }
       k += counts[i];
     }
@@ -765,7 +1049,7 @@ bool serverStart(const ServerConfig& cfg, ConnFactory http, std::string& err, Co
     if (fFtp < 0) logf("FTP port %d: %s (FTP off)", cfg.ftpPort, ferr.c_str());
     else {
       auto lf = new Listener(); lf->fd = fFtp; lf->make = ftp; lf->port = cfg.ftpPort;
-      threads[threads.size() > 1 ? 1 : 0]->add(lf);
+      threads[0]->add(lf);  // with the other one, so that the other threads can rest
       g_ftpPort = cfg.ftpPort;
     }
   }
@@ -780,8 +1064,9 @@ bool serverStart(const ServerConfig& cfg, ConnFactory http, std::string& err, Co
 }
 void serverStop() {
   watchdogStop();
-  netQuit = true;
+  quitSleepers(netQuit);
   g_ftpPort = 0;
+  for (auto t : threads) t->wake.set();
   for (auto t : threads) { t->th.join(); delete t; }
   threads.clear();
   diskStop();
@@ -800,9 +1085,17 @@ static void watchdogLoop() {
 #ifdef SW2_PLUGIN
   double lastMem = nowSec();
 #endif
+  bool idle = false;  // nobody connected and nothing wrong at the last check
   while (!watchdogQuit) {
-    for (int i = 0; i < 20 && !watchdogQuit; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // 2 s
+    waitWhileAsleep(watchdogQuit);
+    if (idle) watchdogWake.wait(REST_WAIT_MS);  // until somebody connects
+    for (double until = nowSec() + 2; !watchdogQuit && !g_asleep;) {  // 2 s
+      double left = until - nowSec();
+      if (left <= 0) break;
+      watchdogWake.wait((int)(left * 1000) + 1);
+    }
     if (watchdogQuit) break;
+    if (g_asleep) continue;  // (and then 2 s awake before anything is judged)
     double now = nowSec();
 #ifdef SW2_PLUGIN
     if (now - lastMem >= 600) { lastMem = now; logf("memory: %s", memoryReport().c_str()); }
@@ -812,11 +1105,11 @@ static void watchdogLoop() {
     std::vector<std::string> problems;
     bool netStuck = false;
     char b[200];
-    // Network threads: each goes round its loop at least every 20 ms.
+    // Network threads: each goes round its loop at least every second, unless it rests.
     int live = 0;
     for (size_t i = 0; i < threads.size(); i++) {
       double beat = threads[i]->beat;
-      if (beat > 0 && now - beat > 15) {
+      if (!threads[i]->resting && beat > 0 && now - beat > 15) {
         snprintf(b, sizeof b, "network thread %d has not gone round its loop for %.0f s", (int)i, now - beat);
         problems.push_back(b); netStuck = true;
       }
@@ -852,6 +1145,8 @@ static void watchdogLoop() {
       g_reportReq++;   // what they were doing, before they go
       g_dropReq++;
     }
+    idle = problems.empty() && counted == 0 && live == 0;
+    for (size_t i = 0; i < diskThreads.size() && i < 16; i++) if (diskBusySince[i] > 0) idle = false;
     if (problems.empty()) {
       if (troubled) { logf("WATCHDOG: everything is running again"); troubled = false; }
       continue;
@@ -862,21 +1157,29 @@ static void watchdogLoop() {
     logf("WATCHDOG: connections %d (cap %d), moved %lld bytes so far, last movement %.0f s ago, sockets %s",
          (int)g_connections, MAX_CONNECTIONS, (long long)bytes, now - lastMove, g_sockMode.c_str());
     for (auto& x : transfersActive(30.0))
-      logf("WATCHDOG:   %s %s: %lld of %lld bytes, %d connection(s), last active %.0f s ago", x->upload ? "upload" : "download",
+      logf("WATCHDOG:   %s %s: %lld of %lld bytes, %d connection(s), last active %.0f s ago", x->upload ? "receiving" : "sending",
            x->path.c_str(), (long long)x->bytes.load(), (long long)x->total.load(), x->conns.load(), now - x->lastActive);
     if (netStuck) logf("WATCHDOG: a network thread is stuck: SW2Transfer can't recover from this by itself; restart the console");
-    else g_reportReq++;  // each network thread lists its connections on its next loop
+    else {  // each network thread lists its connections on its next loop
+      g_reportReq++;
+      for (auto t : threads) t->wake.set();
+    }
   }
 }
 
 void watchdogStart() {
   if (watchdogRunning) return;
   watchdogQuit = false;
-  watchdogRunning = watchdogThread.start(watchdogLoop, 0x8000);
+  watchdogRunning = watchdogThread.start([] {
+    while (!watchdogQuit) {
+      try { watchdogLoop(); } catch (const std::bad_alloc&) {}  // (out of memory in a report: go on without it)
+    }
+  }, 0x8000);
 }
 void watchdogStop() {
   if (!watchdogRunning) return;
-  watchdogQuit = true;
+  quitSleepers(watchdogQuit);
+  watchdogWake.set();
   watchdogThread.join();
   watchdogRunning = false;
 }

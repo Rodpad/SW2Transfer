@@ -254,6 +254,7 @@ h2 { font-size: 14px; margin: 0; }
   <div class="drop" id="drop">Drop files or folders here or in the file list above to upload into the current folder</div>
   <section class="card">
     <div class="bar xbar"><h2>Transfers</h2><span class="spacer"></span><span class="meta" id="total"></span><button id="cancelAll" class="danger">Cancel transfers</button><button id="clear">Clear finished</button></div>
+    <div class="empty" id="queueNote" hidden></div>
     <div id="xfers"></div>
   </section>
 </main>
@@ -303,7 +304,7 @@ h2 { font-size: 14px; margin: 0; }
     <li>Click folders to open them; the path at the top jumps back up. Uploads go into the folder you are in.</li>
     <li><b>Upload files</b> picks one or more files. <b>Upload folder</b> picks a whole folder, subfolders included.</li>
     <li>You can also drag files and folders (several at once) anywhere onto the page.</li>
-    <li>Up to 4 files upload at once, one connection each; a big file on its own is split into chunks that all the connections send together.</li>
+    <li>Up to 4 files upload at once, one connection each; a big file on its own is split into chunks that all the connections send together. The rest wait here in your browser, and there is no limit to how many, so keep this page open until they finish.</li>
     <li>If a file is already on the Switch, you are asked once, when its turn comes: <b>Overwrite all</b>, <b>Skip all</b> or <b>Cancel transfer</b> (which stops this upload and removes the files it had started).</li>
   </ol>
   <h3>Downloading and managing files</h3>
@@ -318,7 +319,7 @@ h2 { font-size: 14px; margin: 0; }
     <li><b>Password:</b> press &minus; on the Switch to set one. This page then asks for it, and keeps you signed in for 12 hours; <b>Sign out</b> ends it early.</li>
     <li><b>Cancel transfers</b> (under Transfers) stops every transfer and copy, from any device. Unfinished uploads and copies are deleted from the Switch. On the Switch, press X twice; in a terminal, <code>sw2xfer.py cancel</code>.</li>
     <li>Copies run on the Switch and show their progress under Transfers. A copy into the same folder is named &ldquo;name copy&rdquo;. Moves are instant and never replace an existing item.</li>
-    <li><b>Download selected</b> saves one ticked file as itself. Anything more comes as one zip, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. The Switch builds the zip as it sends it, so there is no size limit and the download starts straight away; it uses one connection, and if it is interrupted it starts again from the beginning. A file's own <b>Download</b> button always saves just that file.</li>
+    <li><b>Download selected</b> saves one ticked file as itself. Anything more comes as one zip, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. Your browser keeps the queue, however many files there are, and fetches them over all its connections, then saves the zip once it has everything. Over 3.5 GB, the Switch builds the zip as it sends it instead; that uses one connection, and starts again from the beginning if it is interrupted. If there are too many files for that, you get several zips. A file's own <b>Download</b> button always saves just that file.</li>
   </ul>
   <h3>The SW2Transfer app and the background plugin</h3>
   <p>This page works with either part of SW2Transfer on your Switch 2, at the same address and with the same password:</p>
@@ -458,6 +459,12 @@ function sorted(ents) {
     const r = sortKey === "name" ? byName(a, b) : ((a[sortKey] || 0) - (b[sortKey] || 0)) || byName(a, b);
     return r * sortDir;
   });
+}
+// During a queue: soon, not after every file (a long folder takes a moment to list).
+let soonTimer = null, listMs = 0;
+function refreshSoon() {
+  if (soonTimer) return;
+  soonTimer = setTimeout(async () => { const t = performance.now(); await refresh(); listMs = performance.now() - t; soonTimer = null; }, Math.max(1000, listMs * 10));
 }
 async function refresh() {
   if (search) { crumbs(); return runSearch(); }
@@ -600,6 +607,7 @@ function searchNote() {
 $("search").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); startSearch(); } });
 $("search").addEventListener("input", () => { if (!$("search").value.trim()) endSearch(); });  // emptied, or its × pressed
 $("searchClose").onclick = endSearch;
+const ROWS = 1000; let rowsMax = ROWS, rowsFor = null;  // rows of a long folder on the page
 const parentDir = (p) => p.replace(/\/[^/]*$/, "") || "/";
 // Goes to the folder an item is in, with the item's buttons showing.
 function showInFolder(p) {
@@ -618,9 +626,12 @@ function render() {
   shown = ents.map((e) => ({ path: e.path, name: e.name, dir: e.dir, size: e.size, modified: e.modified, ro: !!e.ro }));
   for (const id of ["mkdir", "upFiles", "upFolder"]) { $(id).disabled = cwdRO; $(id).title = cwdRO ? "This folder is read-only" : ""; }
   $("drop").textContent = cwdRO ? "This folder is read-only: copy or download from it" : "Drop files or folders here or in the file list above to upload into the current folder";
-  for (const p of [...selected.keys()]) if (!shown.some((e) => e.path === p)) selected.delete(p);
+  const there = new Set(shown.map((e) => e.path));
+  for (const p of [...selected.keys()]) if (!there.has(p)) selected.delete(p);
   if (!search && cwd !== srcOf(cwd).path) ents.unshift({ name: "..", dir: true, up: true });
-  for (const e of ents) {
+  // A long folder shows its first rows, and more when asked (ticking everything still takes them all).
+  if (rowsFor !== cwd) { rowsFor = cwd; rowsMax = ROWS; }
+  for (const e of ents.slice(0, rowsMax)) {
     const tr = document.createElement("tr"); tr.className = "row";
     const td = (cls, text) => { const c = document.createElement("td"); c.className = cls; if (text !== undefined) c.textContent = text; return c; };
     const sel = td("sel"), name = td("name");
@@ -687,6 +698,14 @@ function render() {
       if (p === openPath) { tr.classList.add("open"); acts.classList.add("open"); }
     }
   }
+  if (ents.length > rowsMax) {
+    const tr = document.createElement("tr"), td = document.createElement("td"), b = document.createElement("button");
+    td.className = "empty"; td.colSpan = 6;
+    b.textContent = `Show ${Math.min(ROWS, ents.length - rowsMax).toLocaleString()} more`;
+    b.onclick = () => { rowsMax += ROWS; render(); };
+    td.append(`Showing ${rowsMax.toLocaleString()} of ${ents.length.toLocaleString()} items. `, b);
+    tr.append(td); list.append(tr);
+  }
   if (!ents.length) list.insertAdjacentHTML("beforeend", `<tr><td></td><td class="empty" colspan="5">${search ? (search.busy ? '<span class="spin"></span>Searching\u2026' : search.error ? "" : "Nothing found") : "Empty folder"}</td></tr>`);
   selUpdate();
 }
@@ -726,8 +745,16 @@ function addXfer(name, size, up) {  // up: true upload, false download, "copy", 
   el.querySelector(".p").textContent = name;
   const box = $("xfers"); if (!xfers.length) box.innerHTML = ""; box.prepend(el);
   const x = { el, size, done: 0, t0: performance.now(), state: "run", up };
-  xfers.push(x); return x;
+  xfers.push(x);
+  // A queue of thousands of files would fill the page: only the latest finished ones stay listed.
+  if (xfers.length > 300) {
+    const old = xfers.filter((o) => o.state === "done" || o.state === "skipped" || o.state === "browser");
+    for (const o of old.slice(0, Math.max(0, old.length - 100))) { o.el.remove(); o.gone = true; unlisted++; }
+    for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].gone) xfers.splice(i, 1);
+  }
+  return x;
 }
+let unlisted = 0;  // finished files no longer shown
 function paint() {
   let speed = 0;
   for (const x of xfers) {
@@ -736,17 +763,21 @@ function paint() {
     const mbs = x.done / sec / 1048576;
     el.querySelector(".prog > div").style.width = (x.size ? 100 * x.done / x.size : 100) + "%";
     if (x.state === "queued") { s.textContent = "waiting"; continue; }
-    if (x.state === "run") { if (x.up !== "copy" && x.up !== "sum") speed += mbs; s.textContent = `${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s`; }
+    if (x.state === "run" && x.note) { speed += mbs; s.textContent = `${x.note()} · ${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s`; }
+    else if (x.state === "run") { if (x.up !== "copy" && x.up !== "sum") speed += mbs; s.textContent = `${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s`; }
     else if (x.state === "browser") { el.classList.add("done"); s.textContent = `${human(x.size)} passed to your browser's downloads`; }
     else if (x.state === "skipped") { el.classList.add("done"); s.textContent = "Skipped: already on the Switch"; }
     else if (x.state === "done" && x.up === "sum") { el.classList.add("done", "sumdone"); s.textContent = "Click to show the checksum"; }
     else if (x.state === "done") { el.classList.add("done"); s.textContent = `${human(x.size)} in ${sec.toFixed(1)} s · ${mbs.toFixed(1)} MB/s`; }
     else { el.classList.add("failed"); s.textContent = x.error || "Failed"; }
   }
+  const left = upQueue.length, n = (k) => `${k.toLocaleString()} ${k === 1 ? "file" : "files"}`;
+  $("queueNote").hidden = !left && !unlisted;
+  $("queueNote").textContent = [left ? `${n(left)} waiting to upload (${human(upWaitingBytes)})` : "", unlisted ? `${n(unlisted)} finished earlier` : ""].filter(Boolean).join(" · ");
   $("total").textContent = speed ? speed.toFixed(1) + " MB/s" : "";
 }
 setInterval(paint, 250);
-$("clear").onclick = () => { for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].state !== "run") { xfers[i].el.remove(); xfers.splice(i, 1); } if (!xfers.length) $("xfers").innerHTML = ""; };
+$("clear").onclick = () => { unlisted = 0; for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].state !== "run") { xfers[i].el.remove(); xfers.splice(i, 1); } if (!xfers.length) $("xfers").innerHTML = ""; };
 
 // Cancel all: every request of a transfer carries its id (?x=); after a
 // cancel the Switch refuses those ids (410), here or on any other device.
@@ -832,10 +863,17 @@ function askDuplicate(remote) {  // resolves "overwrite", "skip" or "cancel"
   return p;
 }
 
-const upQueue = []; let upBusy = false;
+const upQueue = []; let upBusy = false, upWaitingBytes = 0;  // files waiting here; each gets its row in the list when it starts
+const upNext = () => { const it = upQueue.shift(); upWaitingBytes -= it.file.size; it.x = addXfer(it.remote, it.file.size, true); return it; };
+function upClear() {  // files that had not started: one row says how many
+  const n = upQueue.length; if (!n) return;
+  const x = addXfer(n === 1 ? upQueue[0].remote : `${n.toLocaleString()} files that were waiting`, upWaitingBytes, true);
+  upQueue.length = 0; upWaitingBytes = 0;
+  x.state = "cancelled"; x.error = "Cancelled"; x.t1 = performance.now();
+}
 let upWaiters = [];  // idle upload connections; woken when there may be work
 const wakeUploads = () => { const w = upWaiters; upWaiters = []; w.forEach((f) => f()); };
-function queueUpload(file, remote) { upQueue.push({ file, remote, x: addXfer(remote, file.size, true) }); wakeUploads(); pumpUploads(); }
+function queueUpload(file, remote) { upQueue.push({ file, remote }); upWaitingBytes += file.size; wakeUploads(); pumpUploads(); }
 async function pumpUploads() {
   if (upBusy) return; upBusy = true;
   while (upQueue.length) {
@@ -846,7 +884,7 @@ async function pumpUploads() {
     let stopped = false;
     const stopRun = () => {
       if (stopped) return; stopped = true;
-      for (const it of upQueue.splice(0)) { it.x.state = "cancelled"; it.x.error = "Cancelled"; it.x.t1 = performance.now(); }
+      upClear();
       runCtl.abort(); wakeAll();
     };
     const wakeAll = wakeUploads;
@@ -856,7 +894,7 @@ async function pumpUploads() {
         if (signal.aborted) return;
         let task = null;
         if (upQueue.length && active.length < Math.min(FILES_AT_ONCE, n)) {
-          const it = upQueue.shift();
+          const it = upNext();
           const f = { ...it, id: newId(), next: 0, left: it.file.size, ready: false, dead: false };
           active.push(f); task = { f, start: true };
         } else {
@@ -878,7 +916,7 @@ async function pumpUploads() {
               if (choice !== "overwrite") {
                 if (choice === "skip") { x.state = "skipped"; x.t0 = x.t1 = performance.now(); }
                 else { x.state = "cancelled"; x.error = "Cancelled"; x.t1 = performance.now(); }
-                f.dead = true; drop(f); refresh(); continue;
+                f.dead = true; drop(f); refreshSoon(); continue;
               }
             }
             if (signal.aborted) throw new Cancelled();
@@ -887,7 +925,7 @@ async function pumpUploads() {
             if (file.size <= chunk) {
               // No offset: the Switch creates (or replaces) the file in this one request.
               await withRetry(async () => check(await fetch(`/ul${enc(remote)}?total=${file.size}&x=${f.id}`, { method: "PUT", body: file, signal })));
-              x.done = file.size; x.state = "done"; x.t1 = performance.now(); drop(f); refresh();
+              x.done = file.size; x.state = "done"; x.t1 = performance.now(); drop(f); refreshSoon();
             } else {
               await withRetry(async () => check(await fetch("/api/create?" + new URLSearchParams({ path: remote, size: file.size, x: f.id }), { method: "POST", signal })));
               f.ready = true; wakeAll();
@@ -896,10 +934,10 @@ async function pumpUploads() {
             const part = file.slice(task.off, Math.min(task.off + chunk, file.size));
             await withRetry(async () => { if (signal.aborted) throw new Cancelled(); check(await fetch(`/ul${enc(remote)}?offset=${task.off}&total=${file.size}&x=${f.id}`, { method: "PUT", body: part, signal })); });
             x.done += part.size; f.left -= part.size;
-            if (f.left <= 0 && !f.dead) { x.state = "done"; x.t1 = performance.now(); drop(f); refresh(); }
+            if (f.left <= 0 && !f.dead) { x.state = "done"; x.t1 = performance.now(); drop(f); refreshSoon(); }
           }
         } catch (e) {
-          if (!f.dead) { f.dead = true; failXfer(x, e); drop(f); refresh(); }
+          if (!f.dead) { f.dead = true; failXfer(x, e); drop(f); refreshSoon(); }
           if (isCancel(e)) return;
         }
       }
@@ -1199,13 +1237,19 @@ $("viewDlg").addEventListener("keydown", (e) => {
   if (e.key === "ArrowRight") { e.preventDefault(); $("viewNext").click(); }
 });
 
-// ---- Download selected: more than one item comes as one zip that the Switch
-// streams (folders kept, any size, saved straight to disk by the browser).
+// ---- Download selected: more than one item is saved as one zip, folders
+// kept. The queue is here, not on the Switch: the page looks through the
+// folders, fetches the files over all its connections, and puts the zip
+// together, so any number of files works. Too big for the browser's memory:
+// the Switch streams the zip instead, or, if there are too many files for
+// that, it is saved here as several zips.
 // Items from different folders (search results) go in under the folder they
 // share, as paths: dir "/a", names "b/x.txt" and "c". An item inside a folder
 // that is also there is left to come in with the folder.
 function zipParts(items) {
-  items = items.filter((e) => !items.some((o) => o !== e && o.dir && e.path.startsWith(o.path + "/")));
+  const dirs = new Set(items.filter((e) => e.dir).map((e) => e.path));
+  const inside = (p) => { for (let d = parentDir(p); d !== "/"; d = parentDir(d)) if (dirs.has(d)) return true; return false; };
+  items = items.filter((e) => !inside(e.path));
   let dir = parentDir(items[0].path);
   while (!items.every((e) => e.path.startsWith(dir === "/" ? "/" : dir + "/"))) dir = parentDir(dir);
   return { items, dir, names: items.map((e) => e.path.slice(dir === "/" ? 1 : dir.length + 1)).join("\n") };
@@ -1213,14 +1257,159 @@ function zipParts(items) {
 async function downloadZip(items) {
   const parts = zipParts(items), dir = parts.dir;
   items = parts.items;
-  const name = (items.length === 1 ? items[0].name : "transfer") + ".zip";
-  let z;
-  try { z = await api("GET", "/api/zip", { dir, names: parts.names }); }
-  catch (e) { alert("Couldn't make the zip: " + e.message); return; }
-  const x = addXfer(name, z.size, false);
+  const base = items.length === 1 ? items[0].name : "transfer", name = base + ".zip";
+  if (dir.startsWith("/:")) {  // NAND, firmware, game card: one file at a time is safest for the console
+    try { await switchZip(dir, parts.names, name); } catch (e) { alert("Couldn't make the zip: " + e.message); }
+    return;
+  }
+  const signal = abortCtl.signal, x = addXfer(name, 0, false);
+  try {
+    let found = { files: [], dirs: [], bytes: 0 };
+    x.note = () => `Looking through folders, ${found.files.length.toLocaleString()} files so far`;
+    await walkSwitch(dir, items, found, signal);
+    if (found.bytes > BROWSER_MAX && parts.names.length < 100000) {
+      try { await switchZip(dir, parts.names, name, x); return; }
+      catch (e) { if (e.login) throw e; }  // too many files for the Switch to zip: several zips from here
+    }
+    x.size = found.bytes; x.t0 = performance.now();
+    await browserZips(found, base, x, signal);
+    x.t1 = performance.now();
+  } catch (e) { failXfer(x, e); }
+}
+async function switchZip(dir, names, name, x) {
+  const z = await api("GET", "/api/zip", { dir, names });
+  x = x || addXfer(name, z.size, false);
   const a = document.createElement("a"); a.href = `/zip/${z.token}/${encodeURIComponent(name)}`; a.download = name;
   document.body.append(a); a.click(); a.remove();
-  x.done = z.size; x.state = "browser"; x.t1 = performance.now();
+  x.size = x.done = z.size; x.state = "browser"; x.t1 = performance.now();
+}
+// Every file and folder in items, with its name in the zip.
+async function walkSwitch(dir, items, found, signal) {
+  const rel = (p) => p.slice(dir === "/" ? 1 : dir.length + 1), todo = [];
+  const add = (e) => { if (e.dir) { found.dirs.push({ rel: rel(e.path) + "/", modified: e.modified }); todo.push(e.path); } else { found.files.push({ path: e.path, rel: rel(e.path), size: e.size, modified: e.modified }); found.bytes += e.size; } };
+  items.forEach(add);
+  while (todo.length) {
+    if (signal.aborted) throw new Cancelled();
+    const d = todo.pop();
+    const j = await withRetry(() => api("GET", "/api/list", { path: d }));
+    for (const e of j.entries) add({ ...e, path: join(d, e.name) });
+  }
+}
+// Fetches the files and saves them as one zip, or as several of up to
+// BROWSER_MAX each. A file that can't be fetched is left out and counted.
+async function browserZips(found, base, x, signal) {
+  const groups = [[]], alone = []; let sum = 0;
+  for (const f of found.files) {
+    if (f.size > BROWSER_MAX) { alone.push(f); continue; }  // saved by itself, as its own Download button does
+    if (sum + f.size > BROWSER_MAX) { groups.push([]); sum = 0; }
+    groups[groups.length - 1].push(f); sum += f.size;
+  }
+  const { n, chunk } = settings(), id = newId();
+  let done = 0, bad = 0;
+  x.note = () => `${done.toLocaleString()} of ${found.files.length.toLocaleString()} files`;
+  for (let g = 0; g < groups.length; g++) {
+    const files = groups[g];
+    // Next piece of work: a file, or the next chunk of a big one.
+    let at = 0, off = 0;
+    const next = () => {
+      while (at < files.length) {
+        const f = files[at];
+        if (!f.parts) { f.parts = []; f.crcs = []; f.left = Math.max(1, Math.ceil(f.size / chunk)); }
+        const i = off / chunk, a = off;
+        off += chunk;
+        if (off >= f.size) { at++; off = 0; }
+        if (!f.size) { done++; continue; }
+        if (f.bad) continue;
+        return { f, i, a, b: Math.min(a + chunk, f.size) };
+      }
+      return null;
+    };
+    const worker = async () => {
+      for (let t; (t = next());) {
+        const { f, i, a, b } = t;
+        try {
+          const buf = await withRetry(async () => {
+            if (signal.aborted) throw new Cancelled();
+            const r = check(await fetch(`/dl${enc(f.path)}?x=${id}`, { headers: f.size > chunk ? { Range: `bytes=${a}-${b - 1}` } : {}, signal }));
+            const got = await r.arrayBuffer();
+            if (got.byteLength !== b - a) throw new Error("the file changed");
+            return got;
+          });
+          f.crcs[i] = crc32(new Uint8Array(buf)); f.parts[i] = new Blob([buf]);
+          x.done += b - a;
+          if (--f.left === 0) done++;
+        } catch (e) {
+          if (isCancel(e) || signal.aborted) throw new Cancelled();
+          if (!f.bad) { f.bad = true; bad++; }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: n }, worker));
+    const zip = zipBlob(g ? [] : found.dirs, files.filter((f) => !f.bad), chunk);
+    saveBlob(zip, groups.length > 1 ? `${base} (part ${g + 1} of ${groups.length}).zip` : base + ".zip");
+    for (const f of files) f.parts = f.crcs = null;
+  }
+  for (const f of alone) {
+    await new Promise((r) => setTimeout(r, 1000));  // (browsers can drop a download started right behind another)
+    const a = document.createElement("a"); a.href = `/dl${enc(f.path)}?dl=1`; a.download = f.path.split("/").pop();
+    document.body.append(a); a.click(); a.remove();
+    x.done += f.size; done++;
+  }
+  if (bad) { x.state = "failed"; x.error = `${bad.toLocaleString()} ${bad === 1 ? "file" : "files"} couldn't be downloaded. The rest are in the zip.`; }
+  else x.state = "done";
+}
+// CRC-32, eight bytes at a time.
+const CRC_T = (() => {
+  const t = Array.from({ length: 8 }, () => new Uint32Array(256));
+  for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[0][i] = c; }
+  for (let k = 1; k < 8; k++) for (let i = 0; i < 256; i++) t[k][i] = (t[k - 1][i] >>> 8) ^ t[0][t[k - 1][i] & 255];
+  return t;
+})();
+function crc32(b) {
+  const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC_T; let c = -1, i = 0;
+  for (const e = b.length - 7; i < e; i += 8) {
+    c ^= b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24;
+    c = t7[c & 255] ^ t6[c >>> 8 & 255] ^ t5[c >>> 16 & 255] ^ t4[c >>> 24] ^ t3[b[i + 4]] ^ t2[b[i + 5]] ^ t1[b[i + 6]] ^ t0[b[i + 7]];
+  }
+  for (; i < b.length; i++) c = t0[(c ^ b[i]) & 255] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+// The CRC of two pieces joined, from theirs (len: bytes in the second).
+function crcJoin(a, b, len) {
+  const mul = (x, y) => { let p = 0; for (let m = 0x80000000; m; m >>>= 1) { if (x & m) p ^= y; y = y & 1 ? (y >>> 1) ^ 0xEDB88320 : y >>> 1; } return p >>> 0; };
+  let p = 0x80000000, sq = 0x00800000;  // x^0 and x^8
+  for (let n = len; n; n = Math.floor(n / 2)) { if (n % 2) p = mul(sq, p); sq = mul(sq, sq); }
+  return (mul(p, a) ^ b) >>> 0;
+}
+// A zip (stored, not compressed) under 4 GB of folders and fetched files.
+function zipBlob(dirs, files, chunk) {
+  const out = [], cd = [], utf8 = new TextEncoder(); let at = 0, cdLen = 0;
+  const add = (e, crc) => {
+    const name = utf8.encode(e.rel), size = e.size || 0, t = new Date((e.modified || 0) * 1000), y = t.getFullYear();
+    const time = y < 1980 ? 0 : t.getHours() << 11 | t.getMinutes() << 5 | t.getSeconds() >> 1;
+    const date = y < 1980 ? 33 : (y - 1980) << 9 | (t.getMonth() + 1) << 5 | t.getDate();
+    const h = new DataView(new ArrayBuffer(30 + name.length)), c = new DataView(new ArrayBuffer(46 + name.length));
+    const common = (v, o) => { v.setUint16(o, 20, true); v.setUint16(o + 2, 0x0800, true); v.setUint16(o + 6, time, true); v.setUint16(o + 8, date, true); v.setUint32(o + 10, crc, true); v.setUint32(o + 14, size, true); v.setUint32(o + 18, size, true); v.setUint16(o + 22, name.length, true); };
+    h.setUint32(0, 0x04034b50, true); common(h, 4); new Uint8Array(h.buffer).set(name, 30);
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 3 << 8 | 20, true); common(c, 6);
+    c.setUint32(38, e.dir ? (0o40755 << 16 | 0x10) >>> 0 : (0o100644 << 16) >>> 0, true); c.setUint32(42, at, true); new Uint8Array(c.buffer).set(name, 46);
+    out.push(h.buffer); cd.push(c.buffer); at += h.byteLength + size; cdLen += c.byteLength;
+  };
+  for (const d of dirs) add({ ...d, dir: true, size: 0 }, 0);
+  for (const f of files) {
+    let crc = f.size ? f.crcs[0] : 0;
+    for (let i = 1; i < f.parts.length; i++) crc = crcJoin(crc, f.crcs[i], f.parts[i].size);
+    add(f, crc); for (const p of f.parts) out.push(p);
+  }
+  const n = cd.length, big = n >= 0xFFFF, v = new DataView(new ArrayBuffer((big ? 76 : 0) + 22)); let o = 0;
+  if (big) {  // more files than the plain end record can count
+    v.setUint32(0, 0x06064b50, true); v.setUint32(4, 44, true); v.setUint16(12, 45, true); v.setUint16(14, 45, true);
+    v.setUint32(24, n, true); v.setUint32(32, n, true); v.setUint32(40, cdLen, true); v.setUint32(48, at, true);
+    v.setUint32(56, 0x07064b50, true); v.setUint32(64, at + cdLen, true); v.setUint32(72, 1, true); o = 76;
+  }
+  v.setUint32(o, 0x06054b50, true); v.setUint16(o + 8, big ? 0xFFFF : n, true); v.setUint16(o + 10, big ? 0xFFFF : n, true);
+  v.setUint32(o + 12, cdLen, true); v.setUint32(o + 16, at, true);
+  return new Blob([...out, ...cd, v.buffer], { type: "application/zip" });
 }
 
 async function cancelEverything() {
@@ -1229,7 +1418,7 @@ async function cancelEverything() {
   abortCtl.abort(); abortCtl = new AbortController();
   if ($("dupDlg").open) $("dupDlg").close();
   dupPolicy = null;
-  for (const q of upQueue.splice(0)) { q.x.state = "cancelled"; q.x.error = "Cancelled"; q.x.t1 = performance.now(); }
+  upClear();
   setTimeout(refresh, 1500);  // the Switch removes unfinished uploads
 }
 $("cancelAll").onclick = cancelEverything;

@@ -1,11 +1,13 @@
 #include "vfs.h"
 #include "sysfs.h"
+#include "net.h"
 #include <atomic>
 #include <algorithm>
 #include <functional>
 #include <vector>
 #include <map>
 #include <mutex>
+#include <new>
 #include <chrono>
 #include <string.h>
 #include <stdio.h>
@@ -97,27 +99,35 @@ static int64_t nModifiedTime(const std::string& path) {
   FsTimeStampRaw ts; memset(&ts, 0, sizeof ts); FsPath p(path);
   return R_SUCCEEDED(fsFsGetFileTimeStampRaw(sd, p.p, &ts)) && ts.is_valid ? (int64_t)ts.modified : 0;
 }
-static bool nList(const std::string& path, std::vector<Entry>& out, std::string& err) {
-  FsDir d; FsPath p(path);
-  Result rc = fsFsOpenDirectory(sd, p.p, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &d);
-  if (R_FAILED(rc)) { err = resStr(rc); return false; }
-  std::vector<FsDirectoryEntry> buf(256);
-  for (;;) {
+struct CardLister : Lister {
+  FsDir d; std::string path; std::vector<FsDirectoryEntry> buf;
+  bool isOpen = false;
+  ~CardLister() { if (isOpen) fsDirClose(&d); }
+  bool next(std::vector<Entry>& out, std::string& err) override {
+    out.clear();
     s64 n = 0;
-    rc = fsDirRead(&d, &n, buf.size(), buf.data());
-    if (R_FAILED(rc)) { err = resStr(rc); fsDirClose(&d); return false; }
-    if (n <= 0) break;
+    Result rc = fsDirRead(&d, &n, buf.size(), buf.data());
+    if (R_FAILED(rc)) { err = resStr(rc); return false; }
     for (s64 i = 0; i < n; i++) out.push_back({buf[i].name, buf[i].type == FsDirEntryType_Dir, buf[i].file_size});
+    // Created / modified times: one call per entry (the listing runs on the
+    // disk pool, so a big folder does not hold up transfers).
+    for (auto& e : out) {
+      FsTimeStampRaw ts; memset(&ts, 0, sizeof ts);
+      FsPath ep(path == "/" ? "/" + e.name : path + "/" + e.name);
+      if (R_SUCCEEDED(fsFsGetFileTimeStampRaw(sd, ep.p, &ts)) && ts.is_valid) { e.created = (int64_t)ts.created; e.modified = (int64_t)ts.modified; }
+    }
+    return n > 0;
   }
-  fsDirClose(&d);
-  // Created / modified times: one call per entry (the listing runs on the
-  // disk pool, so a big folder does not hold up transfers).
-  for (auto& e : out) {
-    FsTimeStampRaw ts; memset(&ts, 0, sizeof ts);
-    FsPath ep(path == "/" ? "/" + e.name : path + "/" + e.name);
-    if (R_SUCCEEDED(fsFsGetFileTimeStampRaw(sd, ep.p, &ts)) && ts.is_valid) { e.created = (int64_t)ts.created; e.modified = (int64_t)ts.modified; }
-  }
-  return true;
+};
+static std::shared_ptr<Lister> nOpenList(const std::string& path, std::string& err) {
+  auto l = std::make_shared<CardLister>();
+  l->path = path;
+  l->buf.resize(32);  // (25 KB)
+  FsPath p(path);
+  Result rc = fsFsOpenDirectory(sd, p.p, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &l->d);
+  if (R_FAILED(rc)) { err = resStr(rc); return nullptr; }
+  l->isOpen = true;
+  return l;
 }
 static bool nMkdir(const std::string& path, std::string& err) {
   FsPath p(path); Result rc = fsFsCreateDirectory(sd, p.p);
@@ -187,24 +197,35 @@ static int64_t nModifiedTime(const std::string& path) {
   struct stat st;
   return ::stat(real(path).c_str(), &st) == 0 ? (int64_t)st.st_mtime : 0;
 }
-static bool nList(const std::string& path, std::vector<Entry>& out, std::string& err) {
-  DIR* d = opendir(real(path).c_str());
-  if (!d) { err = strerror(errno); return false; }
-  while (dirent* e = readdir(d)) {
-    std::string n = e->d_name;
-    if (n == "." || n == "..") continue;
-    struct stat st;
-    if (::stat(real(path == "/" ? "/" + n : path + "/" + n).c_str(), &st)) continue;
-    bool dir = S_ISDIR(st.st_mode);
+struct HostLister : Lister {
+  DIR* d = nullptr; std::string path;
+  ~HostLister() { if (d) closedir(d); }
+  bool next(std::vector<Entry>& out, std::string&) override {
+    out.clear();
+    while (out.size() < 32) {
+      dirent* e = readdir(d);
+      if (!e) break;
+      std::string n = e->d_name;
+      if (n == "." || n == "..") continue;
+      struct stat st;
+      if (::stat(real(path == "/" ? "/" + n : path + "/" + n).c_str(), &st)) continue;
+      bool dir = S_ISDIR(st.st_mode);
 #ifdef __APPLE__
-    int64_t created = st.st_birthtimespec.tv_sec;
+      int64_t created = st.st_birthtimespec.tv_sec;
 #else
-    int64_t created = st.st_ctim.tv_sec;
+      int64_t created = st.st_ctim.tv_sec;
 #endif
-    out.push_back({n, dir, dir ? 0 : (int64_t)st.st_size, created, (int64_t)st.st_mtime});
+      out.push_back({n, dir, dir ? 0 : (int64_t)st.st_size, created, (int64_t)st.st_mtime});
+    }
+    return !out.empty();
   }
-  closedir(d);
-  return true;
+};
+static std::shared_ptr<Lister> nOpenList(const std::string& path, std::string& err) {
+  auto l = std::make_shared<HostLister>();
+  l->path = path;
+  l->d = opendir(real(path).c_str());
+  if (!l->d) { err = strerror(errno); return nullptr; }
+  return l;
 }
 static bool nMkdir(const std::string& path, std::string& err) {
   if (::mkdir(real(path).c_str(), 0755)) { err = strerror(errno); return false; } return true;
@@ -246,9 +267,26 @@ static const char* RO_ERR = "read-only: the firmware, NAND and game card folders
 bool readOnly(const std::string& path) { return sysfs::owns(path); }
 Kind stat(const std::string& path, int64_t* sz) { return sysfs::owns(path) ? sysfs::stat(path, sz) : nStat(path, sz); }
 int64_t modifiedTime(const std::string& path) { return sysfs::owns(path) ? sysfs::modifiedTime(path) : nModifiedTime(path); }
+struct SysLister : Lister {  // (firmware, NAND, game card: read in one go)
+  std::vector<Entry> all; size_t at = 0;
+  bool next(std::vector<Entry>& out, std::string&) override {
+    out.clear();
+    for (; at < all.size() && out.size() < 32; at++) out.push_back(std::move(all[at]));
+    return !out.empty();
+  }
+};
+std::shared_ptr<Lister> openList(const std::string& path, std::string& err) {
+  if (!sysfs::owns(path)) return nOpenList(path, err);
+  auto l = std::make_shared<SysLister>();
+  if (!sysfs::list(path, l->all, err)) return nullptr;
+  return l;
+}
 bool list(const std::string& path, std::vector<Entry>& out, std::string& err) {
-  if (sysfs::owns(path)) return sysfs::list(path, out, err);
-  if (!nList(path, out, err)) return false;
+  auto l = openList(path, err);
+  if (!l) return false;
+  std::vector<Entry> some; std::string e;
+  while (l->next(some, e)) { heapGuard(); for (auto& x : some) out.push_back(std::move(x)); }
+  if (!e.empty()) { err = e; return false; }
   return true;
 }
 bool mkdir(const std::string& path, std::string& err) {
@@ -403,7 +441,7 @@ static void trimLocked(size_t keep, double t, bool all) {
 
 void reap(bool all) {
   std::lock_guard<std::mutex> lk(mu);
-  trimLocked(MAX_OPEN, nowSec(), all);
+  try { trimLocked(MAX_OPEN, nowSec(), all); } catch (const std::bad_alloc&) {}  // (called from main loops: next time)
 }
 
 bool inUse(const std::string& path) {

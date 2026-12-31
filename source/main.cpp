@@ -2,6 +2,7 @@
 // (hbmenu under kaiHEN). HTTP (web page + sw2xfer client) on
 // 6967; one file can be read or written by many connections at once.
 #include <switch.h>
+#include <kaihen.h>
 #include <algorithm>
 #include "updater.h"
 #include <arpa/inet.h>
@@ -95,6 +96,17 @@ static std::string human(double n) {
 // plugin from before the wrapper, still takes a console restart.
 static const char* PLUGIN_DIR = "sdmc:/kaihen/plugins";
 static const char* PLUGIN_PATH = "sdmc:/kaihen/plugins/sw2transfer.nso";  // the wrapper
+// kaiHEN 1.0.0 moves that file to a folder of its own when it starts, and
+// starts it from there. Installing still writes PLUGIN_PATH, which every
+// version takes: 1.0.0 then moves it over the one in the folder.
+#define PLUGIN_FOLDER "sdmc:/kaihen/plugins/sw2transfer"
+static const char* PLUGIN_FOLDER_PATH = PLUGIN_FOLDER "/sw2transfer.nso";
+// Where a kaiHEN up to 20261201.1 packs the plugin each time it starts it (a
+// newer one packs it in the plugin's folder, and may leave this one behind).
+static const char* OLD_PACKAGES = "sdmc:/kaihen/plugin-packages";
+static const char* OLD_PACKAGE = "sdmc:/kaihen/plugin-packages/sw2transfer.nsp";
+// Every version writes this when it starts: a line for each plugin it found.
+static const char* PLUGIN_STATUS = "sdmc:/kaihen/plugin-status.txt";
 static const char* PLUGIN_BUNDLED = "romfs:/plugin/sw2transfer.nso";
 static const char* CORE_DIR = "sdmc:/switch/sw2transfer/plugin";
 static const char* CORE_PATH = "sdmc:/switch/sw2transfer/plugin/sw2transfer-core.nro";
@@ -240,6 +252,136 @@ static bool writeAtomic(const char* path, const std::string& bytes) {
   if (!ok) remove(tmp.c_str());
   return ok;
 }
+// The same from the files on the SD card, for a kaiHEN between those two
+// releases: the package it made last is the one in the folder. Without an old
+// package, the older kaiHEN never started the plugin, so if it is in the status
+// file, a newer one did.
+static bool folderPackageIsNewer() {
+  if (!fileExists(OLD_PACKAGES)) return true;
+  struct stat old, now;
+  if (stat(OLD_PACKAGE, &old) != 0) return ("\n" + readWhole(PLUGIN_STATUS)).find("\nsw2transfer:") != std::string::npos;
+  return stat(PLUGIN_FOLDER "/sw2transfer.nsp", &now) == 0 && now.st_mtime > old.st_mtime;
+}
+static bool openHen(Service* hen) {
+  Service ro{};
+  if (R_FAILED(kaihenGetRoSession(&ro))) return false;
+  Result rc = kaihenOpenHomebrewSession(&ro, hen);
+  serviceClose(&ro);
+  return R_SUCCEEDED(rc);
+}
+// Whether the running kaiHEN starts plugins from folders: 1.0.0 (HEN protocol
+// 15) does. An older one ignores a folder that a newer one left behind.
+static bool kaihenHasFolders() {
+  static int protocol = -1;  // 0: HEN can't be asked
+  if (protocol < 0) {
+    protocol = 0;
+    Service hen{};
+    if (openHen(&hen)) {
+      HenStatus st{};
+      if (R_SUCCEEDED(henGetStatus(&hen, &st))) protocol = (int)st.protocol_version;
+      serviceClose(&hen);
+    }
+    logf("kaiHEN: HEN protocol %d", protocol);
+  }
+  return protocol >= 15 || folderPackageIsNewer();
+}
+// kaiHEN 1.0.0 and later (and what is built from them) start one plugin while
+// they run: HEN's commands 100 and 101 (kaihen/protocol.h), spelled out here so
+// that the app builds with an older libkaihen too. An older HEN answers that it
+// doesn't know the command; whether it does is asked, never guessed from a
+// version.
+struct HenActionRequest { char name[64]; u32 action; u32 reserved; };
+struct HenActionStatus { u32 phase; u32 stage; Result result; u32 outcome; u64 process_id; };
+static_assert(sizeof(HenActionRequest) == 72 && sizeof(HenActionStatus) == 24, "HEN's layout");
+enum { HEN_RUN_PLUGIN_ACTION = 100, HEN_GET_PLUGIN_ACTION_STATUS = 101, HEN_ACTION_START = 1, HEN_PHASE_FINISHED = 3 };
+static bool kaihenStartsPlugins() {
+  static int can = -1;
+  if (can < 0) {
+    can = 0;
+    Service hen{};
+    if (openHen(&hen)) {
+      HenActionStatus st{};
+      Result rc = serviceDispatchOut(&hen, HEN_GET_PLUGIN_ACTION_STATUS, st);  // only reads
+      can = R_SUCCEEDED(rc);
+      serviceClose(&hen);
+      logf("kaiHEN: %s", can ? "it can start a plugin while it runs" : "it starts plugins only when it starts");
+    }
+  }
+  return can == 1;
+}
+// Has kaiHEN start the installed plugin now, and waits until its core has
+// started (it waits for this app to close, as after any start with the app
+// open). False with the reason: the plugin will then start with kaiHEN.
+static bool startPluginNow(std::string& err) {
+  Service hen{};
+  if (!kaihenStartsPlugins() || !openHen(&hen)) { err = "this kaiHEN can't"; return false; }
+  HenActionRequest req{};
+  snprintf(req.name, sizeof req.name, "sw2transfer");
+  req.action = HEN_ACTION_START;
+  Result rc = 0;
+  char code[48];
+  for (int i = 0; i < 20; i++) {  // a plugin that was just stopped is still ending, or kaiHEN is busy: up to 10 s
+    rc = serviceDispatchIn(&hen, HEN_RUN_PLUGIN_ACTION, req);
+    if (R_SUCCEEDED(rc) || (rc != MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized) && rc != 0x95c)) break;
+    svcSleepThread(500000000ULL);
+  }
+  if (rc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)) {  // it runs already (kaiHEN started it a moment ago)
+    serviceClose(&hen);
+    for (int i = 0; i < 150; i++) {  // up to 15 s: it waits 10 s before it loads its core
+      if (fileExists(PLUGIN_RUNNING_FILE)) return true;
+      svcSleepThread(100000000ULL);
+    }
+    err = "kaiHEN says it runs, but it did not start in 15 seconds";
+    return false;
+  }
+  if (R_FAILED(rc)) { serviceClose(&hen); snprintf(code, sizeof code, "kaiHEN answered 0x%x", rc); err = code; return false; }
+  remove(PLUGIN_RUNNING_FILE);  // the core of the new one writes it when it has started
+  HenActionStatus st{};
+  for (int i = 0; i < 300; i++) {  // up to 30 s: kaiHEN waits for a game that is starting, then 5 s for the plugin
+    svcSleepThread(100000000ULL);
+    rc = serviceDispatchOut(&hen, HEN_GET_PLUGIN_ACTION_STATUS, st);
+    if (R_FAILED(rc) || st.phase == HEN_PHASE_FINISHED) break;
+  }
+  serviceClose(&hen);
+  if (R_FAILED(rc) || st.phase != HEN_PHASE_FINISHED || R_FAILED(st.result)) {
+    snprintf(code, sizeof code, "kaiHEN answered 0x%x at step %u", R_FAILED(rc) ? rc : st.result, st.stage);
+    err = st.phase != HEN_PHASE_FINISHED && R_SUCCEEDED(rc) ? "kaiHEN did not finish in 30 seconds" : code;
+    return false;
+  }
+  logf("kaiHEN started the background plugin (outcome %u)", st.outcome);
+  for (int i = 0; i < 300; i++) {  // up to 30 s: the plugin waits 10 s before it loads its core
+    if (fileExists(PLUGIN_RUNNING_FILE)) return true;
+    svcSleepThread(100000000ULL);
+  }
+  err = "the plugin did not start in 30 seconds";
+  return false;
+}
+// The plugin file that kaiHEN will start next, or null when there is none. A
+// new file in PLUGIN_PATH comes before the one in the folder.
+static const char* installedPluginPath() {
+  if (fileExists(PLUGIN_PATH)) return PLUGIN_PATH;
+  return kaihenHasFolders() && fileExists(PLUGIN_FOLDER_PATH) ? PLUGIN_FOLDER_PATH : nullptr;
+}
+static std::string installedPluginBytes() {
+  const char* p = installedPluginPath();
+  return p ? readWhole(p) : "";
+}
+// A different copy in PLUGIN_PATH would replace an up-to-date one in the folder
+// the next time kaiHEN starts: drops it.
+static bool dropOtherWrapper(const std::string& wrapper) {
+  if (wrapper.empty() || !fileExists(PLUGIN_PATH) || !kaihenHasFolders()) return false;
+  if (readWhole(PLUGIN_FOLDER_PATH) != wrapper || readWhole(PLUGIN_PATH) == wrapper) return false;
+  return remove(PLUGIN_PATH) == 0;
+}
+// Deletes the plugin from both places, with what kaiHEN keeps in the folder.
+static bool removePluginFiles() {
+  for (const char* p : {PLUGIN_PATH, PLUGIN_FOLDER_PATH})
+    if (remove(p) != 0 && fileExists(p)) return false;
+  for (const char* p : {PLUGIN_FOLDER "/sw2transfer.nsp", PLUGIN_FOLDER "/toolbox.json", PLUGIN_FOLDER "/flags/manual.flag", OLD_PACKAGE}) remove(p);
+  rmdir(PLUGIN_FOLDER "/flags");
+  rmdir(PLUGIN_FOLDER);  // (stays when the user keeps other files in it)
+  return true;
+}
 // Copies the plugin carried by this app to the SD card: the core first, then
 // the wrapper (only when it changed: a running wrapper keeps the one it
 // started with until the console restarts).
@@ -249,7 +391,7 @@ static bool installPlugin(const std::string& wrapper, const std::string& core, s
   if (!writeAtomic(CORE_PATH, core)) { err = "writing the plugin failed (/switch/sw2transfer/plugin)"; return false; }
   mkdir("sdmc:/kaihen", 0777);
   mkdir(PLUGIN_DIR, 0777);
-  if (readWhole(PLUGIN_PATH) != wrapper && !writeAtomic(PLUGIN_PATH, wrapper)) { err = "writing the plugin failed (/kaihen/plugins)"; return false; }
+  if (installedPluginBytes() != wrapper && !writeAtomic(PLUGIN_PATH, wrapper)) { err = "writing the plugin failed (/kaihen/plugins)"; return false; }
   if (FILE* r = fopen(PLUGIN_RECORD, "w")) { fputs(g_buildLabel, r); fclose(r); }  // the bundled plugin is this app's build
   remove(PLUGIN_GUARD_FILE);
   return true;
@@ -521,6 +663,10 @@ struct PluginPanel {
   bool updateWaiting = false;  // running an older build than the one on the SD card
   bool runningWrapper = false;  // the running plugin is the wrapper: it can start an update without a console restart
   bool restartFailed = false;   // a restart in place failed: only a console restart starts it now
+  bool starting = false;        // kaiHEN is starting it now
+  bool canStart = false;        // this kaiHEN can start it while it runs, and nothing holds it back
+  bool startFailed = false;     // that was tried and failed: only a kaiHEN restart starts it now
+  bool heldBack = false;        // skipped after a start or stop that didn't finish: off until it is installed again
   // Set once the user has picked something that only a kaiHEN restart moves
   // on from (Remove, an Add or Update that starts at the next restart, or a
   // restart in place that failed): the panel then shows this and only Close,
@@ -587,6 +733,9 @@ static void drawPluginPanel(const PluginPanel& st) {
   std::string state; gfx::Color col = MUTED;
   // Only whether it runs: while this app is open the plugin waits for it, and that is still running.
   if (st.running || st.paused) { state = "Running"; col = GREEN; }
+  else if (st.installed && st.starting) { state = "Starting"; col = BLUE; }
+  else if (st.installed && st.heldBack) { state = "Turned off"; col = ACCENT; }
+  else if (st.installed && st.canStart && !st.startFailed) { state = "Not running"; col = st.stoppedHere ? ACCENT : BLUE; }
   else if (st.installed && st.stoppedHere) { state = "Not running. It will start when you restart kaiHEN."; col = ACCENT; }
   else if (st.installed) { state = "Not running. It will start when you restart kaiHEN."; col = BLUE; }
   else state = "Not installed";
@@ -602,6 +751,10 @@ static void drawPluginPanel(const PluginPanel& st) {
   if (!st.waitKaihen.empty()) {  // nothing to choose until kaiHEN restarts: say what happens then
     wrapped(st.waitKaihen, BLUE);
   } else {
+  if (st.installed && st.heldBack && !st.running && !st.paused && !st.starting) {
+    wrapped(st.upToDate ? "The plugin didn't start properly last time, so it has been turned off. To turn it back on, uninstall it and install it again."
+                        : "The plugin didn't start properly last time, so it has been turned off. Updating it will turn it back on.", ACCENT);
+  }
   if (st.restartFailed) {
     wrapped("The plugin didn't start again. Restart kaiHEN to start it.", ACCENT);
   }
@@ -620,13 +773,15 @@ static void drawPluginPanel(const PluginPanel& st) {
   }
   y += 12;
   struct A { const char* key; std::string what; bool show; };
+  // Installed, up to date and not running, on a kaiHEN that can start it now.
+  const bool startable = st.installed && st.upToDate && !st.running && !st.paused && st.canStart && !st.startFailed;
   const bool appCan = st.app.state == updater::AVAILABLE || st.app.state == updater::DOWNLOAD_FAILED;
   A acts[] = {  // a list the D-pad moves through: no keys shown but B on Close
     {"", "Update SW2Transfer to v" + st.app.latest, appCan},
     {"", "Check for app updates again", st.app.state == updater::CHECK_FAILED},
-    {"", !st.installed ? "Install plugin" : !st.upToDate ? "Update plugin" : "Start using the update",
-     st.waitKaihen.empty() && !autoUpdates && (!st.installed || !st.upToDate || (live && !st.restartFailed && st.updateWaiting))},
-    {"", "Uninstall plugin", st.waitKaihen.empty() && (st.installed || st.running || st.paused)},
+    {"", !st.installed ? "Install plugin" : !st.upToDate ? "Update plugin" : startable ? "Start plugin" : "Start using the update",
+     st.waitKaihen.empty() && !autoUpdates && !st.starting && (!st.installed || !st.upToDate || startable || (live && !st.restartFailed && st.updateWaiting))},
+    {"", "Uninstall plugin", st.waitKaihen.empty() && !st.starting && (st.installed || st.running || st.paused)},
     {"B", "Close", true},
   };
   // The keys the main loop acts on for each (app update, app check, A install/update/start, Y remove, B close).
@@ -765,24 +920,35 @@ int main(int argc, char** argv) {
   if (pluginMode) { logf("the background plugin is running: showing its activity"); pollPlugin(view); }
   else if (!serving) startServer();
   double lastPauseAsk = nowSec();
+  double guardSeen = nowSec(); bool guardRechecked = false;  // (see the main loop)
   const std::string bundledPlugin = readWhole(PLUGIN_BUNDLED), bundledCore = readWhole(CORE_BUNDLED);
+  if (dropOtherWrapper(bundledPlugin)) logf("removed another version of the plugin from /kaihen/plugins");
   PluginPanel panel;
   auto refreshPanel = [&]() {
-    panel.installed = fileExists(PLUGIN_PATH);
-    panel.upToDate = panel.installed && readWhole(PLUGIN_PATH) == bundledPlugin && readWhole(CORE_PATH) == bundledCore;
+    panel.installed = installedPluginPath() != nullptr;
+    panel.upToDate = panel.installed && installedPluginBytes() == bundledPlugin && readWhole(CORE_PATH) == bundledCore;
     std::string label;
     readRunning(label, panel.runningWrapper);
     panel.runningWrapper = panel.runningWrapper && (pluginMode || pluginPaused);
     if (panel.runningWrapper && !label.empty()) { std::lock_guard<std::mutex> lk(view.mu); view.version = label; }
     panel.installedVersion = panel.installed ? readWhole(PLUGIN_RECORD) : "";
     if (panel.upToDate) panel.installedVersion = g_buildLabel;
+    // (A plugin that was skipped after a failed start stays off until it is installed or updated again.)
+    panel.heldBack = !pluginMode && !pluginPaused && !panel.starting && fileExists(PLUGIN_GUARD_FILE);
+    panel.canStart = kaihenStartsPlugins() && !panel.heldBack;
   };
   refreshPanel();
   updater::checkAsync(3);  // on the poller thread, once the screen is up: never holds up the app
 
-  // Stay awake while serving.
-  appletSetAutoSleepDisabled(true);
-  appletSetMediaPlaybackState(true);
+  // The console stays awake (and the screen bright) during transfers only.
+  bool keepsAwake = false;
+  auto keepAwake = [&](bool on) {
+    if (on == keepsAwake) return;
+    keepsAwake = on;
+    if (!on) appletReportUserIsActive();  // the time to auto-sleep counts from here, not from the last button press
+    appletSetAutoSleepDisabled(on);
+    appletSetMediaPlaybackState(on);
+  };
 
   logf("start: screen");
   if (!gfx::init(err)) { logf("gfx: %s", err.c_str()); if (serving) serverStop(); socketExit(); romfsExit(); return 1; }
@@ -832,6 +998,7 @@ int main(int argc, char** argv) {
   bool autoUpdateTried = false;  // once per app session: see "on opening" below
   int pendingStop = 0;     // 1 stop, 2 stop and uninstall: done on the frame after "Stopping..." is shown
   bool pendingRestart = false;  // have the wrapper start the core file again, the same way
+  int pendingStart = 0;         // have kaiHEN start the plugin, the same way (1 after an install, 2 after an update, 3 Start plugin)
   int lastMode = -1;       // 1 showing the plugin, 0 serving here (to reset the speed sample on a change)
   auto say = [&](const std::string& msg, bool bad, double secs = 5) { toast = msg; toastBad = bad; toastUntil = nowSec() + secs; };
   while (appletMainLoop()) {
@@ -866,16 +1033,52 @@ int main(int argc, char** argv) {
       } else if (pluginPaused) {
         ok = stopPausedPlugin(e);
         if (ok) { pluginPaused = false; panel.stoppedHere = true; logf("background plugin stopped from the Switch"); }
+      } else if (del) {  // one this app didn't see (it was still starting when the app opened) waits for the port: it stops too
+        std::string unseen;
+        if (stopPausedPlugin(unseen)) logf("background plugin stopped from the Switch (it was waiting unseen)");
       }
-      if (ok && del && remove(PLUGIN_PATH) != 0 && fileExists(PLUGIN_PATH)) { ok = false; e = "could not delete it"; }
+      if (ok && del && !removePluginFiles()) { ok = false; e = "could not delete it"; }
       if (ok && del) { remove(PLUGIN_RECORD); remove(CORE_PATH); remove(PLUGIN_RUNNING_FILE); remove(PLUGIN_GUARD_FILE); }
       if (ok && del) { panel.stoppedHere = false; logf("background plugin removed"); }
       refreshPanel();
-      if (ok) panel.waitKaihen = del ? "Uninstalled. You'll need to restart kaiHEN before you can install it again."
-                                     : "Stopped. It will start again when you restart kaiHEN.";
+      // After an uninstall the plugin has ended and Install stays on offer (a new one
+      // starts at once where kaiHEN can start it, otherwise when kaiHEN restarts).
+      if (ok && !del) panel.waitKaihen = "Stopped. It will start again when you restart kaiHEN.";
       if (!ok) say(std::string(del ? "Couldn't uninstall the plugin: " : "Couldn't stop the plugin: ") + e, true, 6);
       else if (del) say("Background plugin uninstalled. To transfer files, keep SW2Transfer open.", false, 7);
       else say("Background plugin stopped. To transfer files, keep SW2Transfer open.", false, 7);
+    }
+    if (pendingStart) {  // kaiHEN starts the plugin; it waits while this app is open
+      const int kind = pendingStart;  // 1 just installed, 2 just updated, 3 Start plugin
+      pendingStart = 0;
+      std::string e;
+      const bool started = startPluginNow(e);
+      panel.starting = false;
+      if (started) {
+        std::string label; bool wrapper = false;
+        readRunning(label, wrapper);
+        pluginPaused = true;
+        panel.stoppedHere = false;
+        { std::lock_guard<std::mutex> lk(view.mu); view.version = label; view.refused = 0; }
+        logf("background plugin started by kaiHEN: %s", label.c_str());
+        say(kind == 1 ? "The background plugin is installed and running."
+            : kind == 2 ? "The background plugin has updated and is running." : "The background plugin is running.", false, 7);
+        refreshPanel();
+      } else {
+        logf("background plugin: kaiHEN did not start it: %s", e.c_str());
+        refreshPanel();
+        panel.startFailed = true;
+        if (panel.heldBack) {  // a restart won't start it either: the panel says how to turn it back on
+          say("The background plugin didn't start properly, so it has been turned off. Choose Updates to turn it back on.", true, 8);
+        } else {
+          panel.waitKaihen = kind == 1 ? "Installed. It will start the next time you restart kaiHEN."
+                           : kind == 2 ? "Updated. The update will start the next time you restart kaiHEN."
+                                       : "The plugin didn't start. It will start when you restart kaiHEN.";
+          say(kind == 1 ? "Background plugin installed. It will start when you restart kaiHEN."
+              : kind == 2 ? "Background plugin updated. It will start when you restart kaiHEN."
+                          : "The background plugin didn't start. Restart kaiHEN to start it.", kind == 3, 7);
+        }
+      }
     }
     if (pendingRestart) {  // the core stops (it cleans up), and the wrapper loads the core file again
       pendingRestart = false;
@@ -902,10 +1105,18 @@ int main(int argc, char** argv) {
         remove(PLUGIN_RESTART_FILE);
         pluginPaused = false;
         panel.stoppedHere = true;
-        panel.restartFailed = true;
-        panel.waitKaihen = "The plugin didn't start again. It will start when you restart kaiHEN.";
         logf("background plugin restart in place failed: %s", ok ? "it did not start again in 15 s" : e.c_str());
-        say("The background plugin didn't start again (" + (ok ? std::string("no answer in 15 seconds") : e) + "). Restart kaiHEN to start it.", true, 8);
+        // A kaiHEN that starts plugins while it runs can start it again (it refuses while
+        // the old one still runs), unless the plugin is held back after a failed start.
+        if (fileExists(PLUGIN_GUARD_FILE)) {  // a restart won't start it either: the panel says how to turn it back on
+          say("The background plugin didn't start again, so it has been turned off. Choose Updates to turn it back on.", true, 8);
+        } else if (kaihenStartsPlugins()) {
+          say("The background plugin didn't start again (" + (ok ? std::string("no answer in 15 seconds") : e) + "). Choose Start plugin in Updates to start it.", true, 8);
+        } else {
+          panel.restartFailed = true;
+          panel.waitKaihen = "The plugin didn't start again. It will start when you restart kaiHEN.";
+          say("The background plugin didn't start again (" + (ok ? std::string("no answer in 15 seconds") : e) + "). Restart kaiHEN to start it.", true, 8);
+        }
       }
       refreshPanel();
     }
@@ -942,7 +1153,11 @@ int main(int argc, char** argv) {
       // An add or update that can't start now (it waits for a kaiHEN restart) is confirmed first.
       const bool startsNowOrLater = live || (pluginMode && panel.runningWrapper && !panel.restartFailed);
       if ((down & HidNpadButton_A) && (!panel.installed || !panel.upToDate) && !startsNowOrLater && !confirmedAdd) {
-        if (!panel.installed) ask(C_ADD, "Install the background plugin? It will start the next time you restart kaiHEN.", "Install plugin");
+        if (!panel.installed && !pluginMode && !pluginPaused && kaihenStartsPlugins())
+          ask(C_ADD, "Install the background plugin? It will start as soon as it is installed.", "Install plugin");
+        else if (panel.installed && !pluginMode && !pluginPaused && kaihenStartsPlugins())
+          ask(C_ADD, "Update the background plugin? It will start as soon as it is updated.", "Update plugin");
+        else if (!panel.installed) ask(C_ADD, "Install the background plugin? It will start the next time you restart kaiHEN.", "Install plugin");
         else if ((pluginMode || pluginPaused) && !panel.runningWrapper && !panel.restartFailed)
           ask(C_ADD, "Update the background plugin? You'll need to restart kaiHEN once to start using the update. After that, you'll be able to update from here without restarting.", "Update plugin");
         else ask(C_ADD, "Update the background plugin? The update will start the next time you restart kaiHEN.", "Update plugin");
@@ -956,6 +1171,7 @@ int main(int argc, char** argv) {
           if (live) { pendingRestart = true; say("Updating the background plugin\xE2\x80\xA6", false, 30); }
           else if (pluginMode && panel.runningWrapper && !panel.restartFailed)
             say("Background plugin updated. You can start using it here once your transfers have finished.", false, 8);
+          else if (!running && kaihenStartsPlugins()) { pendingStart = was ? 2 : 1; panel.starting = true; say("Starting the background plugin\xE2\x80\xA6", false, 70); }
           else {
             panel.waitKaihen = !was ? "Installed. It will start the next time you restart kaiHEN."
                              : running && !panel.runningWrapper && !panel.restartFailed
@@ -974,11 +1190,20 @@ int main(int argc, char** argv) {
       } else if ((down & HidNpadButton_A) && live && panel.updateWaiting) {
         pendingRestart = true;
         say("Starting the update\xE2\x80\xA6", false, 30);
+      } else if ((down & HidNpadButton_A) && panel.installed && panel.upToDate && !pluginMode && !pluginPaused &&
+                 panel.canStart && !panel.startFailed && !panel.starting) {  // Start plugin
+        pendingStart = 3; panel.starting = true;
+        say("Starting the background plugin\xE2\x80\xA6", false, 70);
       }
       if ((down & HidNpadButton_Y) && (panel.installed || pluginMode || pluginPaused))
-        ask(C_REMOVE, "Uninstall the background plugin? Any transfers in progress will be cancelled, and you'll need to restart kaiHEN before you can install it again.", "Uninstall plugin");
+        ask(C_REMOVE, kaihenStartsPlugins() ? "Uninstall the background plugin? Any transfers in progress will be cancelled."
+                                            : "Uninstall the background plugin? Any transfers in progress will be cancelled. If you install it again, you'll need to restart kaiHEN to start it.", "Uninstall plugin");
       down = 0;
     }
+    // A plugin that was just starting or stopping when the panel was last read looks
+    // turned off for a moment: look once more.
+    if (panel.heldBack && !guardRechecked && nowSec() - guardSeen > 3) { guardRechecked = true; refreshPanel(); }
+    if (!panel.heldBack) { guardRechecked = false; guardSeen = nowSec(); }
     if (pluginMode && pauseAnswer == 0 && nowSec() - lastPauseAsk > 3) {  // its transfers may have finished
       lastPauseAsk = nowSec();
       bool idle;
@@ -1045,6 +1270,9 @@ int main(int argc, char** argv) {
     } else {
       active = transfersActive(8.0); totUp = g_bytesUp; totDown = g_bytesDown; conns = g_connections; logs = recentLog(12);
     }
+    // (The list keeps a finished transfer for 8 seconds, which covers the
+    // gaps between files.)
+    keepAwake((plAnswering && !active.empty()) || updater::status().state == updater::DOWNLOADING);
     if ((int)viaPlugin != lastMode) { lastMode = viaPlugin; lastUp = totUp; lastDown = totDown; lastSample = t; }
     panel.running = viaPlugin; panel.paused = pluginPaused;
     { std::lock_guard<std::mutex> lk(view.mu);
@@ -1077,7 +1305,7 @@ int main(int argc, char** argv) {
     // waits for this app (so none of its transfers are cut), once per session.
     // An older plugin, or one the user uninstalled, is left to the panel.
     if (!autoUpdateTried && pluginPaused && panel.runningWrapper && !panel.restartFailed && panel.installed &&
-        !pendingRestart && !pendingStop && !confirmKind) {
+        !pendingRestart && !pendingStart && !pendingStop && !confirmKind) {
       autoUpdateTried = true;
       if (!panel.upToDate || panel.updateWaiting) {
         std::string e;
@@ -1146,7 +1374,10 @@ int main(int argc, char** argv) {
       const char* note = "Background plugin running";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     } else if (panel.installed) {
-      const char* note = "Background plugin not running. It will start when you restart kaiHEN.";
+      const char* note = panel.starting ? "Background plugin starting"
+                         : panel.heldBack ? "Background plugin turned off. Choose Updates to turn it back on."
+                         : panel.canStart && !panel.startFailed ? "Background plugin not running"
+                                                                : "Background plugin not running. It will start when you restart kaiHEN.";
       gfx::text(note, W - M - gfx::textWidth(note, 16), 34, 16, MUTED);
     }
 
@@ -1209,8 +1440,8 @@ int main(int argc, char** argv) {
     gfx::rect(M, y, gw, gh, PANEL, 14, 1, LINE);
     gfx::text("Total", M + 24, y + 16, 18, MUTED);
     gfx::text(mbs(speedUp + speedDown), M + 24, y + 40, 40, TEXT, gfx::BOLD);
-    gfx::text("Upload  " + mbs(speedUp), M + 24, y + 94, 20, UP, gfx::BOLD);
-    gfx::text("Download  " + mbs(speedDown), M + 24, y + 120, 20, DOWN, gfx::BOLD);
+    gfx::text("Receiving  " + mbs(speedUp), M + 24, y + 94, 20, UP, gfx::BOLD);
+    gfx::text("Sending  " + mbs(speedDown), M + 24, y + 120, 20, DOWN, gfx::BOLD);
     char line[160];
     snprintf(line, sizeof line, "%d connection%s", conns, conns == 1 ? "" : "s");
     gfx::text(line, M + 24, y + 150, 16, MUTED);
@@ -1261,7 +1492,9 @@ int main(int argc, char** argv) {
         gfx::text(state, M + 24 + inner - sw, ry, 16, live || cancelled ? col : MUTED, gfx::MONO);
         size_t slash = x->path.find_last_of('/');
         std::string fname = slash == std::string::npos ? x->path : x->path.substr(slash + 1);
-        std::string verb = x->via == "checksum" ? "Checksum  " : x->copy ? "Copy to  " : x->upload ? "Upload  " : "Download  ";
+        std::string verb = x->via == "checksum" ? "Checksum  " : x->copy ? "Copy to  "
+                           // From the Switch's side (the web page and sw2xfer.py say upload and download, the computer's).
+                           : live || cancelled ? (x->upload ? "Receiving  " : "Sending  ") : (x->upload ? "Received  " : "Sent  ");
         float vw = gfx::textWidth(verb, 17, gfx::BOLD);
         gfx::text(verb, M + 24, ry, 17, live || cancelled ? col : MUTED, gfx::BOLD);
         gfx::text(gfx::ellipsize(fname, inner - vw - sw - 16, 17), M + 24 + vw, ry, 17, live ? TEXT : MUTED);
@@ -1358,8 +1591,7 @@ int main(int argc, char** argv) {
   poller.join();
   opsStop();
   if (serving) serverStop();
-  appletSetMediaPlaybackState(false);
-  appletSetAutoSleepDisabled(false);
+  keepAwake(false);
   gfx::imageDestroy(icon);
   gfx::shutdown();
   socketExit();

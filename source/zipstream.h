@@ -11,6 +11,7 @@
 #pragma once
 #include "vfs.h"
 #include <stdint.h>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,7 +35,7 @@ struct Entry {
 // so several downloads of it can run at once.
 struct Zip {
   std::string base;      // folder the entry names are relative to
-  std::vector<Entry> e;  // in stream order
+  std::deque<Entry> e;   // in stream order (not a vector: growing one takes three times the memory)
   int64_t cdStart = 0, cdLen = 0, endStart = 0, total = 0;
   int64_t bytes = 0;     // file data in it
   int files = 0, folders = 0;
@@ -71,6 +72,7 @@ struct Stream {
 // Prepared zips, kept a while so the browser can fetch the one it was given.
 std::string remember(ZipRef z);   // its token
 ZipRef find(const std::string& token);
+void reap(double idle = 0);  // forgets prepared zips not used for idle seconds (0: the usual time)
 
 // (tests) CRC-32 of a buffer, and of two pieces joined.
 uint32_t crc32(uint32_t crc, const void* data, size_t len);

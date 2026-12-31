@@ -42,8 +42,12 @@ Copy `sw2transfer.nro` to `sdmc:/switch/sw2transfer/` and launch it
 from hbmenu (or install it from BrewStore). The screen shows the web and FTP
 addresses, whether a password is set, an upload example for the terminal and
 where to get `sw2xfer.py`, live speed, every file in flight (and whether it
-came by web page, command line or FTP) and a log. Help lists every
-`sw2xfer.py` command and option. The console stays awake while the app is open.
+came by web page, command line or FTP) and a log. The screen and the logs
+name transfers from the Switch's side: Receiving for files coming to it
+(uploads on the web page), Sending for files going to your computer
+(downloads). Help lists every
+`sw2xfer.py` command and option. The console stays awake during transfers, and goes to
+sleep as usual when nothing is transferring.
 
 The buttons along the bottom are chosen with the D-pad (or a stick) and
 pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and on the main screen it exits too.
@@ -52,7 +56,7 @@ pressed with **A**, or tapped. **+** exits from anywhere. **B** goes back, and o
 |---|---|
 | Cancel transfers | Cancel all transfers and copies (after a confirmation) |
 | Password | Set, change or remove the password |
-| Updates | Update the app; install, update or uninstall the background plugin |
+| Updates | Update the app; install, update, start or uninstall the background plugin |
 | Help | Help |
 | Exit (+/B) | Exit |
 
@@ -79,11 +83,11 @@ plugin. kaiHEN starts it when the console starts, so the web page, the
 command line and FTP are always available: no need to open the app first,
 and transfers keep working while a game is running.
 
-- **Install it from the app:** choose **Updates** to open the Updates panel, then
-  **Install plugin**, confirm, and restart kaiHEN (kaiHEN starts its plugins
-  when it starts; with today's kaiHEN that means restarting the console, a
-  coming kaiHEN can restart on its own). The plugin travels inside the app,
-  so there is nothing else to download.
+- **Install it from the app:** choose **Updates** to open the Updates screen, then
+  **Install plugin** and confirm. On kaiHEN 1.0.0 or later the plugin starts
+  as soon as it is installed. On an older kaiHEN, restart kaiHEN to start it
+  (older versions start their plugins only when they start). The plugin
+  travels inside the app, so there is nothing else to download.
 - **Same address, same password, same speed tricks:** web page, command line
   and FTP on the usual ports, with the multi-connection transfers, 4 files at
   once and Cancel transfers.
@@ -97,7 +101,7 @@ and transfers keep working while a game is running.
   restarting kaiHEN, and says "The background plugin has updated to v…".
   Nothing is cut off: if the plugin still has transfers in progress, the
   update waits until they finish (see "How updates start" below).
-- **Updating from a plugin older than 2.1.0:** the Updates panel offers the
+- **Updating from a plugin older than 2.1.0:** the Updates screen offers the
   update; confirm it, then restart kaiHEN once. After that, updates install
   by themselves.
 - **If it ever fails to start,** it's skipped the next time kaiHEN starts, so
@@ -105,26 +109,44 @@ and transfers keep working while a game is running.
   turns it back on.
 - **Uninstall plugin** stops it and deletes it, after a confirmation. Any
   transfers going through it will be cancelled; from then on, keep SW2Transfer
-  open to transfer files. To install it again, restart kaiHEN first.
-- It uses somewhat less memory than the app (a 64 MB heap, half the app's
-  socket pool, 12 connections), so small files move a little slower. It sets
-  aside all the memory it needs when it starts, so heavy use can't make it
-  stop.
+  open to transfer files. **Install plugin** is offered again straight away.
+  On a kaiHEN that can start plugins while it runs, such as 1.0.0, the plugin
+  then starts at once; on an older one, restart kaiHEN to start it.
+- **Start plugin** appears on the Updates screen on kaiHEN 1.0.0 or later when
+  the plugin is installed but not running, and starts it without restarting
+  kaiHEN.
+- It uses about 15 MB of memory in total (14 MB of it reserved when it starts;
+  2.2.2 reserved 80 to 96 MB), and sets aside what
+  transfers need when it starts, so heavy use can't make it stop. Queues of
+  files are kept by the web page or `sw2xfer.py`, and folders of any length are
+  listed in pieces, so neither is limited by its memory. Only a zip built by
+  the Switch is, to about 10,000 files.
 - Its log is `/switch/sw2transfer/plugin-log.txt` (readable once it stops),
   and the previous run's is kept as `plugin-log-previous.txt`, so it can still
   be read after a restart (the app keeps `log-previous.txt` the same way).
   kaiHEN reports whether it started in `/kaihen/plugin-status.txt`.
-- A watchdog checks it every 2 seconds. If it gets stuck with every connection
+- **It rests when it has nothing to do.** With nobody connected, it waits for a
+  connection instead of checking for work. When the console sleeps, the plugin
+  sleeps too, and carries on when the console wakes up. (If that ever causes
+  trouble, an empty file `/switch/sw2transfer/plugin-ignore-sleep` turns the
+  sleep part off from the next start.)
+- A watchdog checks it every 2 seconds while someone is connected. If it gets stuck with every connection
   in use and nothing moving, it closes them all after 30 seconds and carries
   on; a transfer stuck for 2 minutes is closed on its own. Either way it
   writes a `WATCHDOG` report to the log. If the
   console ever fails to start with it, delete `/kaihen/plugins/sw2transfer.nso`
-  from the SD card.
+  and the folder `/kaihen/plugins/sw2transfer` from the SD card.
+- **Works with kaiHEN 1.0.0 and with 20261201.1.** kaiHEN 1.0.0 moves the
+  plugin into `/kaihen/plugins/sw2transfer/` when it starts; the app finds,
+  updates and uninstalls it in either place. When kaiHEN 1.0.0 reloads or
+  stops the plugin, any transfers going through it are cancelled and
+  unfinished uploads removed.
 
 ### How updates start
 
 The plugin is two files. kaiHEN starts a small **wrapper**
-(`/kaihen/plugins/sw2transfer.nso`) at boot, which loads the **core**
+(`/kaihen/plugins/sw2transfer.nso`, or
+`/kaihen/plugins/sw2transfer/sw2transfer.nso` from 1.0.0) at boot, which loads the **core**
 (`/switch/sw2transfer/plugin/sw2transfer-core.nro`, the server) into its own
 process and runs it, the way kaiHEN's homebrew loader runs an NRO (RO maps
 it). To start an update, the app replaces the core file, leaves a restart
@@ -191,13 +213,16 @@ everything with examples).
 - Each file has a Download button that saves just that file; the box at the
   start of a row ticks it. Download selected saves one ticked file as it is; anything more
   comes as one zip, folders kept (one folder as `<folder>.zip`, several items
-  as `transfer.zip`). The Switch builds the zip as it sends it, so there is no
-  size limit; it uses one connection, and an interrupted zip starts again from
-  the beginning. Browser downloads of a single file are put together in
+  as `transfer.zip`). The browser keeps the queue, fetches the files
+  over all its connections and puts the zip together, so any number of files
+  works. Over 3.5 GB the Switch builds the zip as it sends it instead (one
+  connection, and an interrupted zip starts again from the beginning), or, with
+  too many files for that, the browser saves several zips. Browser downloads of a single file are put together in
   memory: a file over 3.5 GB uses one connection instead.
 - 8 connections and 2 MB chunks were the fastest combination in tests, so
   the web page always uses them (with `sw2xfer.py`, `-n` and `--chunk` can
-  still change them). Up to 4 files upload at once, one connection each
+  still change them; `-n` goes from 1 to 8, because more than 8 connections
+  in one transfer was slower in tests). Up to 4 files upload at once, one connection each
   (files up to one chunk in one request), so folders of many small files are
   quick too; a big file on its own gets every connection.
 - A file that is already there is found when its turn comes (a big queue is
@@ -312,7 +337,10 @@ it at 16, and a blocked call holds one), so there is no thread per connection.
 Four network threads poll non-blocking sockets. A disk pool of four threads
 reads and writes the SD in 1 MB chunks, triple-buffered per connection. All
 writers of one file share one `FsFile` handle and use positional writes. Socket
-buffers are 1 MB.
+buffers are 1 MB. The background plugin has 6 of the 1 MB
+buffers, shared by its transfers in turn (one gets up to 3 while nobody waits),
+12 connections and 128 KB socket buffers (512 KB for up to two transfers at a
+time).
 
 The socket service keeps one memory pool for all of an app's sockets, sized
 `sb_efficiency` x (send max + receive max). Every open socket takes part of it,
@@ -332,6 +360,17 @@ address 0. Background chores run on the copy worker (`opsBackground`).
 ```sh
 export DEVKITPRO=/opt/devkitpro && make          # sw2transfer.nro
 tests/host_build.sh && build-host/sw2transfer-host <dir> 6967   # same servers on the Mac (ASan)
+```
+
+The background plugin's wrapper is linked with libkaihen. For a release, use the
+one from kaiHEN 1.0.0: with an older one the plugin still starts, but can't
+answer kaiHEN's request to stop. Get kaiHEN's source, run `make` in its
+`libkaihen` folder, and point the build at it:
+
+```sh
+git clone --branch 1.0.0 https://github.com/ouncebrew/kaihen
+make -C kaihen/libkaihen
+make KAIHEN="$PWD/kaihen/libkaihen"              # in the SW2Transfer folder
 ```
 
 Licences for the bundled fonts and libraries are in `romfs/licenses/`.

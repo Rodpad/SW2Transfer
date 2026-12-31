@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <thread>
 
 namespace {
@@ -24,9 +25,9 @@ int64_t treeSize(const std::string& path) {
   vfs::Kind k = vfs::stat(path, &s);
   if (k != vfs::DIR_) return k == vfs::FILE_ ? s : 0;
   std::vector<vfs::Entry> ents; std::string err;
-  vfs::list(path, ents, err);
   int64_t t = 0;
-  for (auto& e : ents) t += e.dir ? treeSize(path + "/" + e.name) : e.size;
+  if (auto l = vfs::openList(path, err))
+    while (l->next(ents, err)) for (auto& e : ents) t += e.dir ? treeSize(path + "/" + e.name) : e.size;
   return t;
 }
 
@@ -44,7 +45,7 @@ bool copyFile(OpJob& j, const std::string& from, const std::string& to) {
   int64_t size = vfs::size(in.get());
   auto out = vfs::openWrite(to, vfs::TRUNC_FORCE, size, err);
   if (!out) { j.error = to + ": " + err; return false; }
-  std::vector<char> buf(4 << 20);
+  std::vector<char> buf(SW2_COPY_BUF);
   for (int64_t off = 0; off < size;) {
     if (j.cancel) { j.error = "cancelled"; return false; }
     size_t n = (size_t)std::min<int64_t>(buf.size(), size - off);
@@ -62,9 +63,13 @@ bool copyTree(OpJob& j, const std::string& from, const std::string& to) {
   std::string err;
   if (!vfs::mkdir(to, err) && vfs::stat(to) != vfs::DIR_) { j.error = to + ": " + err; return false; }
   std::vector<vfs::Entry> ents;
-  if (!vfs::list(from, ents, err)) { j.error = from + ": " + err; return false; }
-  for (auto& e : ents)
-    if (!copyTree(j, from + "/" + e.name, to + "/" + e.name)) return false;
+  auto l = vfs::openList(from, err);
+  if (!l) { j.error = from + ": " + err; return false; }
+  err.clear();
+  while (l->next(ents, err))
+    for (auto& e : ents)
+      if (!copyTree(j, from + "/" + e.name, to + "/" + e.name)) return false;
+  if (!err.empty()) { j.error = from + ": " + err; return false; }
   return true;
 }
 
@@ -77,7 +82,7 @@ bool checksumFile(OpJob& j) {
   int64_t size = vfs::size(in.get());
   j.total = size;
   auth::Sha256Stream h;
-  std::vector<char> buf(4 << 20);
+  std::vector<char> buf(SW2_COPY_BUF);
   for (int64_t off = 0; off < size;) {
     if (j.cancel) { j.error = "cancelled"; return false; }
     size_t n = (size_t)std::min<int64_t>(buf.size(), size - off);
@@ -87,11 +92,50 @@ bool checksumFile(OpJob& j) {
     off += got; j.done += got;
     if (j.stat) { j.stat->bytes += got; j.stat->lastActive = nowSec(); }
   }
+  // Asked through the open file: by its path the size can read 0 while an upload
+  // that has just ended still has the file open.
+  const int64_t now = vfs::size(in.get());
   in.reset();
-  int64_t now = -1;
-  if (vfs::stat(j.from, &now) != vfs::FILE_ || now != size) { j.error = "The file changed while its checksum was being worked out. Try again."; return false; }
+  if (now != size) { j.error = "The file changed while its checksum was being worked out. Try again."; return false; }
   j.sha256 = h.hex();
   return true;
+}
+
+// Out of memory fails the job, not the process.
+bool guarded(OpJob& j, const std::function<bool()>& fn) {
+  try { return fn(); } catch (const std::bad_alloc&) {
+    logf("out of memory in a copy or checksum (%s)", memoryReport().c_str());
+    j.error = "There wasn't enough memory. Try again when no transfers are running.";
+    return false;
+  }
+}
+
+void runJob(std::shared_ptr<OpJob> j) {
+  j->state = OpJob::RUNNING;
+  if (j->checksum) {
+    int64_t s = 0; vfs::stat(j->from, &s);
+    j->total = s;
+    j->stat = transferAttach(j->from, false, s, "checksum");
+    j->stat->copy = true;  // on the card, not over the network
+    bool ok = guarded(*j, [&] { return checksumFile(*j); });
+    transferDetach(j->stat);
+    logf("checksum %s: %s", j->from.c_str(), ok ? j->sha256.c_str() : j->error.c_str());
+    j->state = ok ? OpJob::DONE : OpJob::FAILED;
+    return;
+  }
+  guarded(*j, [&] { j->total = treeSize(j->from); return true; });
+  j->stat = transferAttach(j->to, true, j->total);
+  j->stat->copy = true;
+  bool ok = guarded(*j, [&] { return copyTree(*j, j->from, j->to); });
+  if (!ok && j->cancel) {
+    // Remove the half-made copy (the destination did not exist before).
+    std::string err;
+    if (vfs::stat(j->to) == vfs::DIR_) vfs::removeDir(j->to, true, err); else vfs::removeFile(j->to, err);
+    j->error = "cancelled";
+  }
+  transferDetach(j->stat);
+  logf("copy %s -> %s: %s", j->from.c_str(), j->to.c_str(), ok ? "done" : j->error.c_str());
+  j->state = ok ? OpJob::DONE : OpJob::FAILED;
 }
 
 void run() {
@@ -105,32 +149,15 @@ void run() {
       if (!tasks.empty()) { task = std::move(tasks.front()); tasks.pop_front(); }
       else { j = queue.front(); queue.pop_front(); }
     }
-    if (task) { task(); continue; }
-    j->state = OpJob::RUNNING;
-    if (j->checksum) {
-      int64_t s = 0; vfs::stat(j->from, &s);
-      j->total = s;
-      j->stat = transferAttach(j->from, false, s, "checksum");
-      j->stat->copy = true;  // on the card, not over the network
-      bool ok = checksumFile(*j);
-      transferDetach(j->stat);
-      logf("checksum %s: %s", j->from.c_str(), ok ? j->sha256.c_str() : j->error.c_str());
-      j->state = ok ? OpJob::DONE : OpJob::FAILED;
+    if (task) {
+      try { task(); } catch (const std::bad_alloc&) { logf("out of memory in a background chore (%s)", memoryReport().c_str()); }
       continue;
     }
-    j->total = treeSize(j->from);
-    j->stat = transferAttach(j->to, true, j->total);
-    j->stat->copy = true;
-    bool ok = copyTree(*j, j->from, j->to);
-    if (!ok && j->cancel) {
-      // Remove the half-made copy (the destination did not exist before).
-      std::string err;
-      if (vfs::stat(j->to) == vfs::DIR_) vfs::removeDir(j->to, true, err); else vfs::removeFile(j->to, err);
-      j->error = "cancelled";
+    try { runJob(j); } catch (const std::bad_alloc&) {
+      transferDetach(j->stat);
+      logf("out of memory in a copy or checksum (%s)", memoryReport().c_str());
+      j->state = OpJob::FAILED;
     }
-    transferDetach(j->stat);
-    logf("copy %s -> %s: %s", j->from.c_str(), j->to.c_str(), ok ? "done" : j->error.c_str());
-    j->state = ok ? OpJob::DONE : OpJob::FAILED;
   }
 }
 }  // namespace

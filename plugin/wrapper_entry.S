@@ -15,6 +15,24 @@
  * its loader return address; its exit jumps back to it with its own stack,
  * so the wrapper's stack pointer and registers are restored here.
  */
+/* int sw2CallOnStack(int (*fn)(void), void* stack_top);
+ * Runs fn on another stack, on this same thread. kaiHEN 1.0.0 starts plugins
+ * with a main stack of 8 KiB; staying on the main thread keeps its handle the
+ * one the core is given (its mutexes need it), which a new thread would not. */
+.section .text.sw2CallOnStack, "ax", %progbits
+.align 2
+.global sw2CallOnStack
+.type sw2CallOnStack, %function
+sw2CallOnStack:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov sp, x1
+    blr x0
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    ret
+.size sw2CallOnStack, . - sw2CallOnStack
+
 .section .text.sw2EnterCore, "ax", %progbits
 .align 2
 .global sw2EnterCore

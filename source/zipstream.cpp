@@ -206,18 +206,28 @@ ZipRef build(const std::string& base, const std::vector<std::string>& names, std
   std::function<bool(const std::string&, const std::string&, int64_t)> addDir = [&](const std::string& path, const std::string& rel, int64_t mtime) {
     Entry d; d.name = rel + "/"; d.dir = true; d.mtime = mtime;
     z->e.push_back(d); z->folders++;
-    std::vector<vfs::Entry> ents;
-    if (!vfs::list(path, ents, err)) { err = "can't list " + path + ": " + err; return false; }
-    for (auto& c : ents) {
-      if (z->e.size() >= MAX_ENTRIES) {
-        err = "more than " + std::to_string(MAX_ENTRIES) + " files and folders: select fewer, or use the command-line client";
-        return false;
+    // A few at a time; the folders in it once it has been read (and closed).
+    std::vector<std::pair<std::string, int64_t>> dirs;
+    {
+      auto l = vfs::openList(path, err);
+      if (!l) { err = "can't list " + path + ": " + err; return false; }
+      std::vector<vfs::Entry> ents; std::string e;
+      while (l->next(ents, e)) {
+        heapGuard();
+        for (auto& c : ents) {
+          if (z->e.size() >= MAX_ENTRIES) {
+            err = "more than " + std::to_string(MAX_ENTRIES) + " files and folders: select fewer, or use the command-line client";
+            return false;
+          }
+          if (c.dir) { dirs.push_back({c.name, c.modified}); continue; }
+          if (skip(join(path, c.name), rel + "/" + c.name)) continue;
+          Entry f; f.name = rel + "/" + c.name; f.size = c.size; f.mtime = c.modified;
+          z->e.push_back(std::move(f)); z->files++; z->bytes += c.size;
+        }
       }
-      if (c.dir) { if (!addDir(join(path, c.name), rel + "/" + c.name, c.modified)) return false; continue; }
-      if (skip(join(path, c.name), rel + "/" + c.name)) continue;
-      Entry f; f.name = rel + "/" + c.name; f.size = c.size; f.mtime = c.modified;
-      z->e.push_back(f); z->files++; z->bytes += c.size;
+      if (!e.empty()) { err = "can't list " + path + ": " + e; return false; }
     }
+    for (auto& d : dirs) if (!addDir(join(path, d.first), rel + "/" + d.first, d.second)) return false;
     return true;
   };
   for (auto& name : names) {
@@ -325,7 +335,11 @@ struct Kept { std::string token; ZipRef z; double used; };
 std::mutex keptMu;
 std::vector<Kept> kept;
 const size_t KEEP = 4;           // the most kept at once
+#ifdef SW2_PLUGIN
+const double KEEP_SECONDS = 120;  // (a big one holds a lot of the plugin's memory; a running download keeps its own)
+#else
 const double KEEP_SECONDS = 1800;
+#endif
 }
 
 std::string remember(ZipRef z) {
@@ -339,6 +353,13 @@ std::string remember(ZipRef z) {
   snprintf(t, sizeof t, "%016llx%04x", (unsigned long long)mix, (unsigned)(counter & 0xFFFF));
   kept.push_back({t, z, now});
   return t;
+}
+
+void reap(double idle) {
+  if (idle <= 0) idle = KEEP_SECONDS;
+  std::lock_guard<std::mutex> lk(keptMu);
+  double now = nowSec();
+  kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const Kept& k) { return now - k.used > idle; }), kept.end());
 }
 
 ZipRef find(const std::string& token) {

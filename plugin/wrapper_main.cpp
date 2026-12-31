@@ -15,7 +15,13 @@
 //
 // Following kaihen#53 (comment 7424372007: "a wrapper plugin that maps and
 // calls your actual plugin") and ounce-hbloader's switch2/clean_main.cpp.
-// The wrapper changes rarely; a new wrapper needs a console restart.
+// The wrapper changes rarely; a new wrapper needs a kaiHEN restart.
+//
+// kaiHEN versions: this starts on 20261201.1 and on 1.0.0. From 1.0.0 (HEN
+// protocol 15) kaiHEN can stop and reload its plugins. It ends one at once
+// unless the plugin accepts its request to exit, so this publishes a plugin
+// service that does, and passes the request on to the core, which cancels its
+// transfers and cleans up. Older versions never send that request.
 #include <switch.h>
 #include <kaihen/plugin.h>
 #include <string.h>
@@ -31,6 +37,7 @@ size_t __nx_heap_size = 0;
 u32 __nx_fs_num_sessions = 1;
 void __appInit(void) {}
 void __appExit(void) {}
+int sw2CallOnStack(int (*fn)(void), void* stack_top);
 u32 sw2EnterCore(const ConfigEntry* entries, u64 return_handle, u64 entry, void* stack_top);
 extern char* fake_heap_start;
 extern char* fake_heap_end;
@@ -55,14 +62,58 @@ const char* GUARD_PATH = "/switch/sw2transfer/plugin-guard";
 // kaiHEN has finished starting before the core runs.
 const u64 BOOT_DELAY_NS = 10000000000ULL;
 const size_t PAGE = 0x1000;
-const size_t WRAPPER_HEAP = 2u << 20;  // the wrapper's own malloc
+const size_t WRAPPER_HEAP = 512u << 10;  // the wrapper's own malloc
+const size_t CORE_HEAP_MIN = 4u << 20;   // less than this and the core is not started
 
-// The process heap: the wrapper's 2 MB first, then the core's image (the NRO
+// The process heap: the wrapper's 512 KB first, then the core's image (the NRO
 // and its BSS, which RO maps elsewhere), then the core's heap.
 u8* g_heapBase = nullptr;
 size_t g_heapSize = 0;
 
-alignas(16) u8 g_coreStack[0x100000];
+alignas(16) u8 g_coreStack[0x40000];
+// The wrapper's own stack: kaiHEN 1.0.0 gives the main thread only 8 KiB.
+alignas(16) u8 g_wrapperStack[0x8000];
+
+// kaiHEN's request to exit (see the top); INVALID_HANDLE when this kaiHEN
+// runtime has none. It stays signaled once kaiHEN has asked.
+Handle g_exitEvent = INVALID_HANDLE;
+// Waits up to ns, or until kaiHEN asks the plugin to exit: true then.
+bool exitAsked(u64 ns = 0) {
+  if (g_exitEvent != INVALID_HANDLE) return R_SUCCEEDED(svcWaitSynchronizationSingle(g_exitEvent, ns));
+  if (ns) svcSleepThread(ns);
+  return false;
+}
+#if HEN_PROTOCOL_VERSION >= 15
+PluginService g_service;
+// The service has no commands of its own: it is there for the exit request.
+Result noCommands(u32, const void*, size_t, void*, size_t* outSize, void*) {
+  *outSize = 0;
+  return KAIHEN_RESULT_UNKNOWN_COMMAND;
+}
+#endif
+// kaiHEN's SM and FS sessions, and the exit request. HEN waits for answers on
+// the control session once the plugin is ready, so the service has to run by
+// then: without it the plugin does not start.
+Result runtimeOpen(Handle* ready) {
+#if HEN_PROTOCOL_VERSION >= 15
+  Handle control = INVALID_HANDLE;
+  Result rc = pluginRuntimeInitializeWithService(ready, &control);
+  if (R_FAILED(rc)) return rc;
+  rc = pluginServiceStart(&g_service, control, noCommands, nullptr);
+  if (R_FAILED(rc)) { pluginRuntimeExit(); return rc; }
+  if (R_FAILED(pluginServiceAcceptExit(&g_service, &g_exitEvent))) g_exitEvent = INVALID_HANDLE;
+  return 0;
+#else
+  return pluginRuntimeInitialize(ready);
+#endif
+}
+void runtimeClose() {
+#if HEN_PROTOCOL_VERSION >= 15
+  g_exitEvent = INVALID_HANDLE;  // the service closes it
+  pluginServiceStop(&g_service);
+#endif
+  pluginRuntimeExit();
+}
 
 // libnx keeps its ThreadVars (the reent and thread pointers) in TLS
 // 0x100..0x200; the core's runtime replaces them with its own. Restored after
@@ -145,7 +196,7 @@ Result runCore() {
   Result rc = readCore(staging, capacity, &h);
   if (R_FAILED(rc)) { wlog("cannot read %s: 0x%x", CORE_PATH, rc); return rc; }
   const size_t image = pageAlign((size_t)h.size + h.bss_size);
-  if (image + (16u << 20) > capacity) { wlog("the core (%u KB) leaves too little heap", (unsigned)(image >> 10)); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
+  if (image + CORE_HEAP_MIN > capacity) { wlog("the core (%u KB) leaves too little heap", (unsigned)(image >> 10)); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
   memset(staging + h.size, 0, h.bss_size);
 
   u64 base = 0;
@@ -153,7 +204,9 @@ Result runCore() {
   if (R_FAILED(rc)) { wlog("RO could not map the core: 0x%x", rc); return rc; }
 
   // The core's environment, as the homebrew loader gives it to an NRO.
-  static char argv[] = "sw2transfer-core --wrapper";
+  // The core shares this process's handles, so it can wait on the event itself.
+  static char argv[64];
+  snprintf(argv, sizeof argv, "sw2transfer-core --wrapper --exit-event=%u", (unsigned)g_exitEvent);
   static ConfigEntry entries[12];
   int i = 0;
   auto add = [&](u32 key, u32 flags, u64 a, u64 b) { entries[i].Key = key; entries[i].Flags = flags; entries[i].Value[0] = a; entries[i].Value[1] = b; i++; };
@@ -209,9 +262,10 @@ Result runCore() {
 
 extern "C" void __libnx_initheap(void) {
   // As the plugin before (plugin_main.cpp): ask for less when the console
-  // has less, rather than stop the boot. The core gets all but 2 MB and its
-  // image; it sizes its buffers to what it gets.
-  static const size_t tries[] = {96u << 20, 80u << 20, 64u << 20, 48u << 20, 40u << 20, 32u << 20};
+  // has less, rather than stop the boot. The core gets all but 512 KB and its
+  // image; it sizes its buffers to what it gets. 14 MB keeps the process
+  // under 16 (what goes where: Makefile.plugin). In steps of 2 MB.
+  static const size_t tries[] = {14u << 20, 12u << 20, 10u << 20, 8u << 20, 6u << 20};
   for (size_t sz : tries) {
     void* addr = nullptr;
     if (R_SUCCEEDED(svcSetHeapSize(&addr, sz))) {
@@ -225,12 +279,12 @@ extern "C" void __libnx_initheap(void) {
   svcExitProcess();  // no memory at all: leave quietly rather than crash the boot
 }
 
-int main(int, char**) {
+static int wrapperMain() {
   Handle ready;
-  if (R_FAILED(pluginRuntimeInitialize(&ready))) return 1;
+  if (R_FAILED(runtimeOpen(&ready))) return 1;
   if (R_FAILED(fsInitialize()) || R_FAILED(fsOpenSdCardFileSystem(&g_sd))) {
     svcSignalEvent(ready);
-    pluginRuntimeExit();
+    runtimeClose();
     return 1;
   }
   g_sdOpen = true;
@@ -248,15 +302,24 @@ int main(int, char**) {
          "not loading it; install the plugin from the app to try again");
     fsFsClose(&g_sd);
     fsExit();
-    pluginRuntimeExit();
+    runtimeClose();
     return 0;
   }
-  svcSleepThread(BOOT_DELAY_NS);
-  Result rc = ldrRoInitialize();
-  wlog("ldr:ro: 0x%x", rc);
-  if (R_SUCCEEDED(rc)) {
+  {
+    u64 program = 0, cores = 0;
+    svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    wlog("built for HEN protocol %d, running as %016llx, cores 0x%llx, exit requests %s", HEN_PROTOCOL_VERSION,
+         (unsigned long long)program, (unsigned long long)cores, g_exitEvent != INVALID_HANDLE ? "on" : "off");
+  }
+  const bool leaving = exitAsked(BOOT_DELAY_NS);
+  if (leaving) wlog("kaiHEN asked the plugin to exit before the core started");
+  Result rc = leaving ? 0 : ldrRoInitialize();
+  if (!leaving) wlog("ldr:ro: 0x%x", rc);
+  if (!leaving && R_SUCCEEDED(rc)) {
     for (int runs = 1;; runs++) {
       if (R_FAILED(runCore())) break;
+      if (exitAsked()) { wlog("kaiHEN asked the plugin to exit: ending"); break; }
       if (!exists(RESTART_PATH)) { wlog("the core stopped (no restart asked for): ending"); break; }
       fsFsDeleteFile(&g_sd, RESTART_PATH);
       wlog("restart %d: loading the core again", runs);
@@ -266,6 +329,8 @@ int main(int, char**) {
   fsFsDeleteFile(&g_sd, RUNNING_PATH);
   fsFsClose(&g_sd);
   fsExit();
-  pluginRuntimeExit();
+  runtimeClose();
   return 0;
 }
+
+int main(int, char**) { return sw2CallOnStack(wrapperMain, g_wrapperStack + sizeof g_wrapperStack); }

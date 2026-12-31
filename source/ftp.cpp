@@ -79,9 +79,9 @@ struct FtpConn : Conn {
 
   void reply(int code, const std::string& msg) { out += std::to_string(code) + " " + msg + "\r\n"; }
   void closeData() {
+    pump.reset(); pump.boostClosed();  // the data socket closes
     if (dataFd >= 0) { close(dataFd); dataFd = -1; }
     if (pasvFd >= 0) { close(pasvFd); pasvFd = -1; }
-    pump.reset();
     dataCmd = D_NONE; dataStarted = false;
   }
 
@@ -123,7 +123,7 @@ struct FtpConn : Conn {
     if (quitting && out.empty()) dead = true;
   }
 
-  bool busy() override { return pump.busy() || passJob; }
+  bool busy() override { return pump.busy() || pump.inLine() || passJob; }
 
   void tick() override {
     if (passJob && passJob->done.load(std::memory_order_acquire)) {
@@ -141,21 +141,21 @@ struct FtpConn : Conn {
       bool whole = dataOffset == 0;
       reply(426, "Cancelled");
       closeData();
-      logf("FTP %s %s: cancelled", upload ? "upload" : "download", p.c_str());
+      logf("FTP %s %s: cancelled", upload ? "receiving" : "sending", p.c_str());
       if (upload && whole) {  // a cancelled upload is removed, as over HTTP
         opsBackground([p] {
           for (int i = 0; i < 50 && vfs::inUse(p); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
           if (vfs::inUse(p)) return;
           vfs::release(p);
           std::string err;
-          if (vfs::removeFile(p, err)) logf("removed unfinished upload %s", p.c_str());
+          if (vfs::removeFile(p, err)) logf("removed partly received file %s", p.c_str());
         });
       }
     } else if (dataStarted) {
       pump.tick();
       if (pump.failed) {
-        logf("FTP %s %s: %s", pump.mode == Pump::RECV_FILE ? "upload" : "download", dataPath.c_str(), pump.error.c_str());
-        reply(pump.mode == Pump::SEND_FILE ? 426 : 451, "Transfer aborted: " + pump.error);
+        logf("FTP %s %s: %s", pump.mode == Pump::RECV_FILE ? "receiving" : "sending", dataPath.c_str(), pump.error.c_str());
+        reply(pump.mode == Pump::SEND_FILE || pump.mode == Pump::SEND_GEN ? 426 : 451, "Transfer aborted: " + pump.error);
         closeData();
       } else if (pump.finished()) {
         reply(226, "Transfer complete");
@@ -223,25 +223,35 @@ struct FtpConn : Conn {
   void listing(const std::string& arg, int style) {  // 0 LIST, 1 NLST, 2 MLSD
     std::string a = arg;
     while (!a.empty() && a[0] == '-') { size_t s = a.find(' '); a = s == std::string::npos ? "" : a.substr(s + 1); }  // "-la"
-    std::string path = vfs::resolve(cwd, a);
-    std::vector<vfs::Entry> ents; std::string err;
+    std::string path = vfs::resolve(cwd, a), err;
     int64_t fsz = 0;
     vfs::Kind k = vfs::stat(path, &fsz);
-    if (k == vfs::FILE_) ents.push_back({vfs::baseName(path), false, fsz, 0, vfs::modifiedTime(path)});
-    else if (k == vfs::NONE || !vfs::list(path, ents, err)) { reply(550, "Cannot list " + path + (err.empty() ? "" : ": " + err)); return; }
-    std::string s;
-    for (auto& e : ents) {
-      if (style == 1) s += e.name + "\r\n";
-      else if (style == 2)
-        s += std::string("type=") + (e.dir ? "dir" : "file") + ";size=" + std::to_string(e.size) + ";modify=" + mdtm(e.modified) + "; " + e.name + "\r\n";
-      else {
-        char line[700];
-        snprintf(line, sizeof line, "%s 1 switch switch %13lld %s %s\r\n", e.dir ? "drwxr-xr-x" : "-rw-r--r--", (long long)e.size,
-                 lsDate(e.modified).c_str(), e.name.c_str());
-        s += line;
+    std::shared_ptr<vfs::Lister> l;
+    std::vector<vfs::Entry> one;
+    if (k == vfs::FILE_) one.push_back({vfs::baseName(path), false, fsz, 0, vfs::modifiedTime(path)});
+    else if (k == vfs::NONE || !(l = vfs::openList(path, err))) { reply(550, "Cannot list " + path + (err.empty() ? "" : ": " + err)); return; }
+    // Sent in pieces, read on the disk pool: a folder of any length takes little memory.
+    pump.sendGen([l, one, style](std::string& s) mutable {
+      std::string e2;
+      while (s.size() < 24000) {
+        std::vector<vfs::Entry> ents;
+        if (!l) ents.swap(one);
+        else if (!l->next(ents, e2)) return false;
+        for (auto& e : ents) {
+          if (style == 1) s += e.name + "\r\n";
+          else if (style == 2)
+            s += std::string("type=") + (e.dir ? "dir" : "file") + ";size=" + std::to_string(e.size) + ";modify=" + mdtm(e.modified) + "; " + e.name + "\r\n";
+          else {
+            char line[700];
+            snprintf(line, sizeof line, "%s 1 switch switch %13lld %s %s\r\n", e.dir ? "drwxr-xr-x" : "-rw-r--r--", (long long)e.size,
+                     lsDate(e.modified).c_str(), e.name.c_str());
+            s += line;
+          }
+        }
+        if (!l) return false;
       }
-    }
-    pump.sendMem(std::move(s));
+      return true;
+    });
     dataCmd = D_SEND; dataPath = path; dataOffset = 0; dataWaitSince = nowSec();
     reply(150, "Here comes the listing");
     maybeStartData();
@@ -385,7 +395,7 @@ struct FtpConn : Conn {
       allo = -1;
       if (!f) { reply(553, "Cannot open: " + err); return; }
       if (append) off = vfs::size(f.get());
-      if (off == 0) logf("FTP upload %s", p.c_str());
+      if (off == 0) logf("FTP receiving %s", p.c_str());
       pump.recvFile(f, off, -1, transferAttach(p, true, total, "ftp"));
       dataCmd = D_RECV; dataPath = p; dataOffset = off; dataWaitSince = nowSec();
       reply(150, "Receiving at offset " + std::to_string(off));

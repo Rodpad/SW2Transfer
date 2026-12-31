@@ -18,9 +18,12 @@
 #include "sysfs.h"
 #include "ops.h"
 #include "auth.h"
+#include "zipstream.h"
 #include <switch.h>
 #include <sys/stat.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <string>
 
@@ -62,19 +65,24 @@ void __libnx_initheap(void) {
 }
 
 // ---------------------------------------------------------------- sockets
-// Half the app's pool (1 MB buffers, efficiency 32): the pool comes out of the
-// plugin's heap. On the console the plugin process may use 210 MB.
-// Efficiency 16 leaves room for MAX_CONNECTIONS (12) sockets.
+// The pool comes out of the plugin's small heap: efficiency x (send + receive
+// buffer). Every open socket takes part of it, and when it runs out every
+// socket on the console stalls, so it is 2.7 times what MAX_CONNECTIONS (12)
+// sockets fill one way, as it was with 1 MB socket buffers. The
+// buffers have a fixed size: net.cpp sets 128 KB on every socket, and 512 KB
+// on the first two running transfers, because one connection alone was half
+// as fast with 128 KB (measured). At most 2 x 512 + 10 x 128 KB fill one way.
 static std::string initSockets() {
   struct Tier { u32 buf, max, eff; const char* name; };
   static const Tier tiers[] = {
-    {0x40000, 0x100000, 16, "buffers up to 1 MB"},   // pool 32 MB
-    {0x20000, 0x80000, 16, "buffers up to 512 KB"},  // pool 16 MB
-    {0x10000, 0x40000, 8, "buffers up to 256 KB"},   // pool 4 MB
-    {0x10000, 0, 4, "64 KB buffers"},                // as kaiHEN's ftpd plugin
+    {0x20000, 0x80000, 4, "128 KB buffers, 512 KB for two transfers"},  // pool 4 MB
+    {0x20000, 0, 16, "128 KB buffers"},  // pool 4 MB
+    {0x18000, 0, 16, "96 KB buffers"},   // pool 3 MB
+    {0x10000, 0, 16, "64 KB buffers"},   // pool 2 MB
+    {0x10000, 0, 4, "64 KB buffers, small pool"},  // as kaiHEN's ftpd plugin
   };
   for (const Tier& t : tiers) {
-    if (t.eff * 2 * (t.max ? t.max : t.buf) > g_heapSize / 2) continue;  // leave half for the rest
+    if (t.eff * 2 * (t.max ? t.max : t.buf) > g_heapSize / 5 * 2) continue;  // leave room for the rest
     SocketInitConfig c = *socketGetDefaultInitConfig();
     c.tcp_tx_buf_size = t.buf; c.tcp_rx_buf_size = t.buf;
     c.tcp_tx_buf_max_size = t.max; c.tcp_rx_buf_max_size = t.max;
@@ -90,6 +98,91 @@ static std::string initSockets() {
 }
 
 static void sleepMs(int ms) { svcSleepThread((u64)ms * 1000000ULL); }
+
+// kaiHEN's request to exit, from the wrapper (0: none, with an older wrapper
+// or kaiHEN): signaled when kaiHEN reloads or stops the plugin. kaiHEN 1.0.0
+// allows 5 seconds for it before it ends the process.
+static Handle g_exitEvent = INVALID_HANDLE;
+static bool g_exitAsked = false;
+static bool exitAsked() {
+  if (!g_exitAsked && g_exitEvent != INVALID_HANDLE && R_SUCCEEDED(svcWaitSynchronizationSingle(g_exitEvent, 0))) g_exitAsked = true;
+  return g_exitAsked;
+}
+// Waits, but no longer than until there is something to do (g_mainWake) or
+// kaiHEN asks to exit.
+static void idleMs(int ms) { g_mainWake.wait(ms, g_exitEvent); }
+
+// ---------------------------------------------------------------- console sleep
+// The console tells its services when it goes to sleep and wakes up through
+// psc:m, one state after the other: awake, partly awake, ready to sleep, and
+// back. Each service has to acknowledge every one, or the console can't go on:
+//  - acknowledge at once, and do no work first (no SD card, no log, no locks
+//    held by others): serverSleep() only leaves a note for the other threads;
+//  - when anything fails, let go of the module, and serve as if there were no
+//    sleep. The same when it can't be registered.
+// Only "awake" counts as awake: the plugin also rests while the console is
+// partly awake for something of its own.
+// SD card file to leave the console's sleep alone, should it ever cause trouble:
+static const char* IGNORE_SLEEP_FILE = "sdmc:/switch/sw2transfer/plugin-ignore-sleep";
+namespace sleepwatch {
+SysThread thread;
+UEvent quit;
+std::atomic<int> sleeps{0};     // times the console started to go to sleep
+std::atomic<Result> error{0};   // why the thread gave up, for the main loop to log
+
+// Takes one state change. False: give up.
+bool take(PscPmModule& m, bool& awake) {
+  PscPmState state;
+  u32 flags;
+  Result rc = pscPmModuleGetRequest(&m, &state, &flags);
+  if (R_FAILED(rc)) { error = rc; return false; }
+  const bool now = state == PscPmState_Awake;
+  if (awake && !now) sleeps++;
+  awake = now;
+  serverSleep(!now);
+  rc = pscPmModuleAcknowledge(&m, state);
+  if (R_FAILED(rc)) { error = rc; return false; }
+  return true;
+}
+void run() {
+  Result rc = pscmInitialize();
+  if (R_FAILED(rc)) { logf("sleep: not told about it (psc:m 0x%x); serving all the time", rc); return; }
+  // An id that none of the known modules has (PscPmModuleId, from Switch 1; if
+  // a Switch 2 one does, registering fails and that is all); after FS, so the SD card still works when this is told.
+  static const u32 after[] = {PscPmModuleId_Fs};
+  PscPmModule m{};
+  rc = pscmGetPmModule(&m, (PscPmModuleId)126, after, 1, true);
+  if (R_FAILED(rc)) { logf("sleep: not told about it (module 0x%x); serving all the time", rc); pscmExit(); return; }
+  logf("sleep: the plugin rests while the console sleeps");
+  bool awake = true;
+  for (bool ok = true; ok;) {
+    s32 i = -1;
+    rc = waitMulti(&i, UINT64_MAX, waiterForEvent(&m.event), waiterForUEvent(&quit));
+    if (R_FAILED(rc)) { error = rc; break; }
+    if (i == 0) { ok = take(m, awake); continue; }
+    // Stopping. A change that came at the same moment is still acknowledged.
+    if (R_SUCCEEDED(eventWait(&m.event, 0))) take(m, awake);
+    break;
+  }
+  pscPmModuleFinalize(&m);
+  eventClose(&m.event);
+  pscPmModuleClose(&m);
+  pscmExit();
+  serverSleep(false);
+}
+void start() {
+  struct stat st;
+  if (stat(IGNORE_SLEEP_FILE, &st) == 0) { logf("sleep: left alone (plugin-ignore-sleep is there)"); return; }
+  ueventCreate(&quit, false);
+  try { thread.start(run, 0x4000); } catch (const std::bad_alloc&) { logf("sleep: no memory to watch for it"); }
+}
+// Before the core returns: the module must not outlive the thread that answers for it.
+void stop() {
+  if (!thread.joinable()) return;
+  ueventSignal(&quit);
+  thread.join();
+}
+}  // namespace sleepwatch
 
 static time_t settingsTime(const char* path) {
   struct stat st;
@@ -125,7 +218,9 @@ static void setGuard() { if (FILE* f = fopen(GUARD_FILE, "w")) fclose(f); }
 // app's plugin panel) before release.
 static int leave(int code, bool sockets) {
   logf("returning to the wrapper (%d)", code);
-  setGuard();
+  // Not when kaiHEN asked: if it ends the process first (after 5 seconds), a
+  // guard left behind would keep the plugin off after the reload.
+  if (!g_exitAsked) setGuard();
   if (sockets) { logf("leaving: sockets"); socketExit(); }
   logf("leaving: time");
   timeExit();
@@ -137,7 +232,9 @@ static int leave(int code, bool sockets) {
   return code;
 }
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; i++)
+    if (!strncmp(argv[i], "--exit-event=", 13)) g_exitEvent = (Handle)strtoul(argv[i] + 13, nullptr, 10);
   // The wrapper's SM session (an override, which this does not close): the
   // services below other than FS (sockets, time) are asked for through it.
   if (R_FAILED(smInitialize())) return 1;
@@ -196,7 +293,24 @@ int main(int, char**) {
   remove(STOP_FILE);
   bool paused = false;
   u64 pausedAt = 0;
+  double lastBusy = nowSec();
+  int sleepsSeen = 0;
+  double sleepLogged = -60;
+  sleepwatch::start();
   for (;;) {
+    if (exitAsked()) { logf("kaiHEN asked the plugin to exit"); break; }
+    if (g_asleep) { idleMs(-1); continue; }  // nothing at all until the console wakes (or kaiHEN asks to exit)
+    // Logged once awake (no SD card work on the way to sleep), and quick changes
+    // together, in one line every 10 seconds at most.
+    if (int n = sleepwatch::sleeps; n != sleepsSeen) {
+      lastBusy = nowSec();
+      if (lastBusy - sleepLogged > 10) {
+        logf("the console slept and woke up%s", n - sleepsSeen > 1 ? (" (" + std::to_string(n - sleepsSeen) + " times)").c_str() : "");
+        sleepsSeen = n;
+        sleepLogged = lastBusy;
+      }
+    }
+    if (Result e = sleepwatch::error.exchange(0)) logf("sleep: 0x%x; from here on the plugin serves all the time", e);
     if (g_pauseRequested) {
       g_pauseRequested = false;
       sleepMs(300);  // the answer leaves first
@@ -212,7 +326,7 @@ int main(int, char**) {
       if (stat(STOP_FILE, &st) == 0) { remove(STOP_FILE); logf("stop requested by the app"); break; }
       if (paused) {
         // The app binds the ports at once; until it has, they are still free.
-        if (armTicksToNs(armGetSystemTick() - pausedAt) < 8000000000ULL) { sleepMs(500); continue; }
+        if (armTicksToNs(armGetSystemTick() - pausedAt) < 8000000000ULL) { idleMs(500); continue; }
       }
       std::string err;
       serving = serverStart(cfg, makeHttpConn, err, makeFtpConn);
@@ -224,16 +338,25 @@ int main(int, char**) {
       } else {
         if (err != lastErr && !paused) logf("cannot start yet: %s", err.c_str());  // e.g. no network yet, or the app has the port
         lastErr = err;
-        sleepMs(paused ? 1000 : 2000);
+        idleMs(paused ? 1000 : 2000);
         continue;
       }
     }
-    sleepMs(250);
+    // With nobody connected for a while there is nothing to look after: files
+    // are closed and lists cleared by then. A first connection ends the wait.
+    const bool idle = nowSec() - lastBusy > 40;
+    idleMs(idle ? 60000 : 250);
+    if (g_asleep) continue;
+    if (g_connections > 0) lastBusy = nowSec();
     vfs::reap();
-    if (++tick % 4 == 0) transfersActive(8.0);  // forgets finished transfers
-    if (tick % 20 == 0) {  // the app may have changed the password
+    if (++tick % 4 == 0) {
+      zipstream::reap();
+      // Forgets finished transfers. (Copies and checksums run with nobody connected.)
+      try { if (!transfersActive(8.0).empty()) lastBusy = nowSec(); } catch (const std::bad_alloc&) { lastBusy = nowSec(); }
+    }
+    if (idle || tick % 20 == 0) {  // the app may have changed the password
       time_t t = settingsTime(SETTINGS);
-      if (t != settingsSeen) { settingsSeen = t; auth::init(SETTINGS); logf("password: %s", auth::enabled() ? "on" : "off"); }
+      if (t != settingsSeen) try { auth::init(SETTINGS); settingsSeen = t; logf("password: %s", auth::enabled() ? "on" : "off"); } catch (const std::bad_alloc&) {}
     }
     if (g_stopRequested) break;  // the app's "Stop until restart"
     if (g_listenerBroken) {  // e.g. after sleep: start again with a new socket
@@ -247,7 +370,8 @@ int main(int, char**) {
   // the process. kaiHEN starts it again at the next restart.
   // Transfers in progress are cancelled (unfinished uploads removed) while
   // the server still runs, so their connections see it and close.
-  sleepMs(300);
+  sleepwatch::stop();  // first: from here on it could not answer the console in time
+  if (!g_exitAsked) sleepMs(300);
   if (serving) {
     cancelAll("stop");
     sleepMs(1500);
@@ -255,6 +379,7 @@ int main(int, char**) {
   }
   opsStop();  // waits for the clean-up of unfinished uploads
   struct stat rst;
-  logf(stat(RESTART_FILE, &rst) == 0 ? "stopped: the wrapper starts the plugin file again" : "stopped until the console restarts");
+  if (g_exitAsked) logf("stopped for kaiHEN");
+  else logf(stat(RESTART_FILE, &rst) == 0 ? "stopped: the wrapper starts the plugin file again" : "stopped until the console restarts");
   return leave(0, true);
 }

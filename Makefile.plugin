@@ -26,10 +26,15 @@ CORE        := sw2transfer-core
 BUILD       := build-plugin
 APP_VERSION := $(shell sed -n 's/^APP_VERSION[[:space:]]*:=[[:space:]]*//p' Makefile)
 
-# Close to the app (which has 3 buffers per connection, 64 spare, 16
-# connections): the plugin process may use 210 MB and runs at about 64.
-# Still 8 transfers at once, what the clients use.
-SIZES    := -DSW2_CHUNK=1048576 -DSW2_NBUF=2 -DSW2_POOL_MAX=8 -DSW2_MAX_CONNECTIONS=12 -DSW2_MAX_TRANSFERS=8
+# The whole plugin stays under 16 MB: a 14 MB heap (plugin/wrapper_main.cpp)
+# holds the wrapper's 512 KB, the core's code (0.8 MB), the 4 MB socket pool
+# (initSockets in plugin/plugin_main.cpp), 6 buffers of 1 MB shared by all
+# transfers (see Pump::take in source/net.cpp), about 0.7 MB of thread stacks,
+# and about 1.5 MB for requests. Nothing may be built in memory that grows with
+# what is on the card: folder listings are sent in pieces (vfs::openList).
+# Still 8 transfers at once, what the clients use, and 4 connections more.
+SIZES    := -DSW2_CHUNK=1048576 -DSW2_NBUF=3 -DSW2_POOL_MAX=6 -DSW2_MAX_CONNECTIONS=12 -DSW2_MAX_TRANSFERS=8 \
+            -DSW2_COPY_BUF=262144 -DSW2_THREAD_STACK=0x18000 -DSW2_SOCK_BUF=131072 -DSW2_SOCK_BUF_BIG=524288 -DSW2_SOCK_BIG_MAX=2
 
 ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
 CXXFLAGS := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) -std=gnu++17 \
@@ -43,6 +48,15 @@ LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$
 LIBS     := -lounce_core
 WRAPPER_LIBS := -lkaihen_plugin -lounce_core
 LIBDIRS  := -L$(PORTLIBS_SWITCH2)/lib -L$(LIBNX)/lib
+
+# Another libkaihen than the devkit's: KAIHEN=<a kaiHEN checkout>/libkaihen,
+# built there with make. Releases need the one from kaiHEN 1.0.0: with an older
+# one the wrapper still starts on both versions, but can't answer kaiHEN's
+# request to exit. (Its log says which it was built with.)
+ifneq ($(strip $(KAIHEN)),)
+CXXFLAGS := -I$(KAIHEN)/include $(CXXFLAGS)
+LIBDIRS  := -L$(KAIHEN)/build $(LIBDIRS)
+endif
 
 SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp
 OFILES   := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/assets.o

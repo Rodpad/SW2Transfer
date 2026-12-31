@@ -98,9 +98,11 @@ std::string jsonStr(const std::string& s) {
 
 std::string headString(int code, const std::string& type, int64_t len, bool keepAlive, const std::string& extra) {
   const char* reason = code == 200 ? "OK" : code == 206 ? "Partial Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-                       code == 416 ? "Range Not Satisfiable" : code == 410 ? "Gone" : code == 401 ? "Unauthorized" : code == 429 ? "Too Many Requests" : code == 409 ? "Conflict" : code == 500 ? "Internal Server Error" : "Error";
+                       code == 416 ? "Range Not Satisfiable" : code == 410 ? "Gone" : code == 401 ? "Unauthorized" : code == 429 ? "Too Many Requests" : code == 409 ? "Conflict" : code == 507 ? "Insufficient Storage" : code == 500 ? "Internal Server Error" : "Error";
   std::string out = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n";
-  out += "Content-Type: " + type + "\r\nContent-Length: " + std::to_string(len) + "\r\n";
+  out += "Content-Type: " + type + "\r\n";
+  if (len >= 0) out += "Content-Length: " + std::to_string(len) + "\r\n";
+  else if (keepAlive) out += "Transfer-Encoding: chunked\r\n";  // (length not known; else it ends where the connection does)
   // No Access-Control-Allow-Origin: only the page served from here (and
   // non-browser clients) may use the API, not other websites.
   // no-cache, not no-store: Chrome fails every request ("Failed to fetch") once a page has had about 16,384
@@ -113,14 +115,14 @@ std::string headString(int code, const std::string& type, int64_t len, bool keep
   return out + extra + "\r\n";
 }
 // A complete JSON response, built on any thread.
-std::string jsonResponse(int code, const std::string& body, bool keepAlive) {
-  return headString(code, "application/json", (int64_t)body.size(), keepAlive, "") + body;
+std::string jsonResponse(int code, std::string body, bool keepAlive) {
+  body.insert(0, headString(code, "application/json", (int64_t)body.size(), keepAlive, ""));  // (in place: a long listing isn't copied)
+  return body;
 }
 
 // At most this many uploads/downloads move data at once, across all clients.
-// Each one can grow its socket buffers to 4 MB, and the socket memory pool
-// (main.cpp) holds 8 of those; past that the Switch's network service stalls
-// every socket. Requests over the limit wait, unread, for a free slot.
+// Each one fills its socket buffers, and past what the socket memory pool
+// (initSockets) holds the Switch's network service stalls every socket. Requests over the limit wait, unread, for a free slot.
 const int MAX_TRANSFERS = SW2_MAX_TRANSFERS;
 std::atomic<int> g_transferSlots{0};
 bool takeTransferSlot() {
@@ -169,6 +171,7 @@ struct HttpConn : Conn {
   std::string method, target, reqPath;
   std::map<std::string, std::string> query, headers;
   JobRef job; std::shared_ptr<std::string> jobOut;
+  std::shared_ptr<Pump::Gen> jobMore;  // set by the job when jobOut is only the start: makes the rest
   std::string putPath; int64_t putLen = 0, putOff = 0;
   double lastActivity;
   int64_t lastMoved = 0;  // pump.moved when last seen (moving bytes counts as activity)
@@ -188,7 +191,7 @@ struct HttpConn : Conn {
     o[0] = {fd, ev, 0};
     return 1;
   }
-  bool busy() override { return pump.busy() || state == WAIT_JOB; }
+  bool busy() override { return pump.busy() || pump.inLine() || state == WAIT_JOB; }
   std::string describe() override {
     static const char* names[] = {"waiting for a request", "receiving a file", "sending", "waiting for the SD card",
                                   "dropping a body", "speed test (receiving)", "speed test (sending)", "waiting for a transfer slot"};
@@ -224,6 +227,7 @@ struct HttpConn : Conn {
 
   void tick() override {
     if (dead) return;
+    pump.boostTick();
     if (pump.moved != lastMoved) { lastMoved = pump.moved; lastActivity = nowSec(); }
     // Mid-request with nothing moving (the client gone, or an SD card job that doesn't return): give up after
     // 2 minutes (5 waiting for a transfer slot), so the connection and its slot are free again.
@@ -235,10 +239,13 @@ struct HttpConn : Conn {
     }
     if (state == PARKED) { route(); if (dead || state == PARKED) return; }  // waiting for a transfer slot
     if (state == WAIT_JOB && job->done.load(std::memory_order_acquire)) {
-      out += *jobOut; job.reset(); jobOut.reset();
-      finishRequest();
+      if (out.empty()) out = std::move(*jobOut); else out += *jobOut;
+      auto more = std::move(jobMore);
+      job.reset(); jobOut.reset(); jobMore.reset();
+      if (more && *more) { pump.sendGen(std::move(*more)); state = SENDING; epoch = g_cancelEpoch; }
+      else finishRequest();
     }
-    if ((state == BODY_PUMP || state == SENDING) && epoch != g_cancelEpoch) { fail("cancelled"); return; }
+    if ((state == BODY_PUMP || state == SENDING) && pump.mode != Pump::SEND_GEN && epoch != g_cancelEpoch) { fail("cancelled"); return; }
     if (state == BODY_PUMP || state == SENDING) {
       pump.tick();
       if (pump.failed) { fail(pump.error); return; }
@@ -252,8 +259,9 @@ struct HttpConn : Conn {
     }
     if (!out.empty() && !sendAll(fd, out)) { fail("connection lost"); return; }
     if (state == HEADERS && out.empty() && closeAfter) { dead = true; return; }
+    if (state == HEADERS && out.empty() && !in.empty()) parseRequest();  // pipelined
     // Idle keep-alive: closed after 2 minutes, or 2 seconds when the connection cap is reached (others are waiting).
-    if (state == HEADERS && in.empty() && nowSec() - lastActivity > (g_connections >= MAX_CONNECTIONS ? 2 : 120)) dead = true;
+    if (state == HEADERS && in.empty() && nowSec() - lastActivity > (g_connections >= MAX_CONNECTIONS ? 2 : pump.boostLarge && pump.boostFd < 0 ? 10 : 120)) dead = true;
   }
 
   void finishRequest() {
@@ -262,11 +270,16 @@ struct HttpConn : Conn {
     if (state == SENDING || state == BODY_PUMP) pump.reset();
     state = HEADERS;
     if (!keepAlive) closeAfter = true;
-    else if (!in.empty()) parseRequest();  // pipelined
+    // A request that came right behind this one (pipelined) starts at the next
+    // tick, not from here: thousands of tiny ones would run through the stack.
   }
 
   void discard() {
+#ifdef SW2_PLUGIN
+    char b[16384];  // its threads have small stacks
+#else
     char b[65536];
+#endif
     while (discardLeft > 0) {
       ssize_t n = recv(fd, b, (size_t)std::min<int64_t>(sizeof b, discardLeft), 0);
       if (n > 0) { discardLeft -= n; if (state == SINK) g_bytesUp += n; continue; }
@@ -376,7 +389,16 @@ struct HttpConn : Conn {
     auto res = std::make_shared<std::string>();
     jobOut = res;
     bool ka = keepAlive;
-    job = diskSubmit([res, fn, ka] { *res = fn(ka); });
+    job = diskSubmit([res, fn, ka] {
+      try { *res = fn(ka); } catch (const std::bad_alloc&) {
+        logf("out of memory for a request (%s)", memoryReport().c_str());
+#ifdef SW2_PLUGIN
+        *res = jsonResponse(507, "{\"ok\":false,\"error\":\"This is too much for the background plugin's memory. Open the SW2Transfer app on the Switch and try again, or choose fewer files.\"}", ka);
+#else
+        *res = jsonResponse(507, "{\"ok\":false,\"error\":\"The Switch ran out of memory. Choose fewer files and try again.\"}", ka);
+#endif
+      }
+    });
     state = WAIT_JOB;
   }
 
@@ -433,6 +455,7 @@ struct HttpConn : Conn {
       if (busy) { respond(409, "application/json", "{\"ok\":false,\"busy\":true,\"error\":\"transfers in progress\"}"); return finishRequest(); }
       logf("the SW2Transfer app opened: it serves while it is open");
       g_pauseRequested = true;
+      g_mainWake.set();
       respond(200, "application/json", "{\"ok\":true}");
 #else
       error(404, "not the background plugin");
@@ -444,7 +467,7 @@ struct HttpConn : Conn {
       if (!local) { error(403, "only from the console itself"); return finishRequest(); }
       if (reqPath == "/api/reload") { auth::reload(); logf("password: %s (changed on the Switch)", auth::enabled() ? "on" : "off"); }
 #ifdef SW2_PLUGIN
-      else { logf("stop requested on the Switch"); g_stopRequested = true; }
+      else { logf("stop requested on the Switch"); g_stopRequested = true; g_mainWake.set(); }
 #else
       else { error(404, "not the background plugin"); return finishRequest(); }
 #endif
@@ -527,19 +550,56 @@ struct HttpConn : Conn {
     }
     if (reqPath == "/api/list") {
       std::string path = vfs::resolve("/", q("path"));
-      // Listing goes through the disk pool so a big folder never stalls others.
-      async([path](bool ka) {
-        std::vector<vfs::Entry> ents; std::string err;
-        if (!vfs::list(path, ents, err))
+      // Listing goes through the disk pool so a big folder never stalls others,
+      // and is sent in pieces, so a folder of any length takes little memory.
+      auto more = std::make_shared<Pump::Gen>();
+      jobMore = more;
+      async([path, more](bool ka) {
+        std::string err;
+        std::shared_ptr<vfs::Lister> l = vfs::openList(path, err);
+        if (!l)
           return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
+        bool first = true;
+        // Adds entries until s is long enough. false: that was the end.
+        auto bad = std::make_shared<std::string>();  // why the folder could not be read further
+        auto fill = [path, l, first, bad](std::string& s) mutable {
+          std::vector<vfs::Entry> ents; std::string e;
+          while (s.size() < 24000) {
+            if (!l->next(ents, e)) {
+              if (!e.empty()) { logf("listing %s: %s", path.c_str(), e.c_str()); *bad = e; throw std::bad_alloc(); }  // breaks the answer off
+              s += "]}";
+              return false;
+            }
+            for (auto& x : ents) {
+              if (!first) s += ",";
+              first = false;
+              s += "{\"name\":" + jsonStr(x.name) + ",\"dir\":" + (x.dir ? "true" : "false") + ",\"size\":" + std::to_string(x.size) +
+                   ",\"created\":" + std::to_string(x.created) + ",\"modified\":" + std::to_string(x.modified) +
+                   (vfs::readOnly(path == "/" ? "/" + x.name : path + "/" + x.name) ? ",\"ro\":true" : "") + "}";
+            }
+          }
+          return true;
+        };
         std::string s = "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"readOnly\":" + (vfs::readOnly(path) ? "true" : "false") + ",\"entries\":[";
-        for (size_t i = 0; i < ents.size(); i++) {
-          if (i) s += ",";
-          s += "{\"name\":" + jsonStr(ents[i].name) + ",\"dir\":" + (ents[i].dir ? "true" : "false") + ",\"size\":" + std::to_string(ents[i].size) +
-               ",\"created\":" + std::to_string(ents[i].created) + ",\"modified\":" + std::to_string(ents[i].modified) +
-               (vfs::readOnly(path == "/" ? "/" + ents[i].name : path + "/" + ents[i].name) ? ",\"ro\":true" : "") + "}";
+        bool go;
+        try { go = fill(s); } catch (const std::bad_alloc&) {
+          if (bad->empty()) throw;
+          return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(*bad) + "}", ka);
         }
-        return jsonResponse(200, s + "]}", ka);
+        if (!go) return jsonResponse(200, std::move(s), ka);
+        auto chunk = [ka](std::string& t) {
+          if (!ka) return;  // (no chunks: the answer ends where the connection does)
+          char h[24]; snprintf(h, sizeof h, "%zx\r\n", t.size());
+          t.insert(0, h); t += "\r\n";
+        };
+        *more = [fill, chunk, ka](std::string& t) mutable {
+          const bool go = fill(t);
+          chunk(t);
+          if (!go && ka) t += "0\r\n\r\n";
+          return go;
+        };
+        chunk(s);
+        return headString(200, "application/json", -1, ka, "") + s;
       });
       return;
     }
@@ -587,12 +647,16 @@ struct HttpConn : Conn {
           if (stale()) return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
           if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(SEARCH_MAX_SECONDS)) { stop = "time"; break; }
           std::string dir = todo.back(); todo.pop_back();
-          std::vector<vfs::Entry> ents;
-          if (!vfs::list(dir, ents, err)) {
+          auto l = vfs::openList(dir, err);
+          if (!l) {
             if (dir == path) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
             continue;  // a folder that can't be read is passed over
           }
           folders++;
+          std::vector<vfs::Entry> ents; std::string e2;
+          while (stop.empty() && l->next(ents, e2)) {
+            heapGuard();
+            if (stale()) return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
           for (auto& e : ents) {
             std::string full = dir == "/" ? "/" + e.name : dir + "/" + e.name;
             if (e.dir) todo.push_back(full);
@@ -600,6 +664,7 @@ struct HttpConn : Conn {
             if (found == SEARCH_MAX_RESULTS) { stop = "results"; break; }
             s += std::string(found++ ? "," : "") + "{\"path\":" + jsonStr(full) + ",\"dir\":" + (e.dir ? "true" : "false") + ",\"size\":" + std::to_string(e.size) +
                  ",\"created\":" + std::to_string(e.created) + ",\"modified\":" + std::to_string(e.modified) + (vfs::readOnly(full) ? ",\"ro\":true" : "") + "}";
+          }
           }
           if (!stop.empty()) break;
           note(folders, found, true);

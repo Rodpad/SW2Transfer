@@ -9,6 +9,8 @@
 #pragma once
 #include <stdint.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -23,6 +25,9 @@
 #include <thread>
 #endif
 
+#ifndef SW2_THREAD_STACK
+#define SW2_THREAD_STACK 0x40000  // (the plugin: smaller, see Makefile.plugin)
+#endif
 // A joinable thread. On the Switch it is a libnx thread, as kaiHEN's own
 // plugins use: std::thread does not start in a kaiHEN plugin process (the
 // process aborts). Never detach (see ops.h).
@@ -32,7 +37,7 @@ class SysThread {
   SysThread(const SysThread&) = delete;
   SysThread& operator=(const SysThread&) = delete;
   ~SysThread() { join(); }
-  bool start(std::function<void()> fn, size_t stackSize = 0x40000);  // false (and logged) if it could not start
+  bool start(std::function<void()> fn, size_t stackSize = SW2_THREAD_STACK);  // false (and logged) if it could not start
   void join();
   bool joinable() const { return started_; }
  private:
@@ -107,6 +112,49 @@ extern std::string g_sockMode;
 extern const char* g_buildLabel;  // version and build, e.g. "1.4.3 (build 9dcfe17)"  // shown on the app's screen and in /api/status
 extern double g_startedAt;      // nowSec() when the process started serving
 
+// ------------------------------------------------------------------ waiting
+// Something for one thread to wait on, with no checking in between. A set()
+// before the wait counts (it is never lost); several count as one.
+class Signal {
+ public:
+#ifdef __SWITCH__
+  Signal() { ueventCreate(&ev_, true); }
+  void set() { ueventSignal(&ev_); }
+  // Waits until set(), for ms at most (below 0: no limit). also: a kernel
+  // event that ends the wait too (left signaled).
+  void wait(int ms, Handle also = INVALID_HANDLE) {
+    const u64 ns = ms < 0 ? UINT64_MAX : (u64)ms * 1000000ULL;
+    s32 i;
+    if (also == INVALID_HANDLE) waitSingle(waiterForUEvent(&ev_), ns);
+    else waitMulti(&i, ns, waiterForUEvent(&ev_), waiterForHandle(also));
+  }
+ private:
+  UEvent ev_;
+#else
+  void set() { { std::lock_guard<std::mutex> lk(mu_); on_ = true; } cv_.notify_one(); }
+  void wait(int ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (ms < 0) cv_.wait(lk, [this] { return on_; });
+    else cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return on_; });
+    on_ = false;
+  }
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool on_ = false;
+#endif
+};
+// Wakes the plugin's main loop (plugin/plugin_main.cpp): a first client
+// connected, the app asked for something, or the console slept or woke.
+extern Signal g_mainWake;
+
+// The console is going to sleep (true) or is awake again (false). While it
+// sleeps, the network threads and the watchdog stand still; connections and
+// transfers stay as they are and carry on after it. Only the last call counts,
+// so any number of quick changes ends up right. Never blocks, from any thread.
+void serverSleep(bool asleep);
+extern std::atomic<bool> g_asleep;
+
 // ------------------------------------------------------------------ disk pool
 struct Job {
   std::function<void()> work;
@@ -137,7 +185,17 @@ JobRef diskSubmit(std::function<void()> work);
 #ifndef SW2_MAX_TRANSFERS
 #define SW2_MAX_TRANSFERS 8
 #endif
+#ifndef SW2_COPY_BUF
+#define SW2_COPY_BUF (4 << 20)  // copies and checksums on the card
+#endif
 enum { CHUNK = SW2_CHUNK, NBUF = SW2_NBUF };
+// Throws std::bad_alloc when the plugin's small heap is nearly full. Work that
+// can grow with what is on the card (folder listings, searches, zips) calls it
+// as it goes, so it stops with an error and leaves memory for everything else.
+// An allocation nobody catches ends the process, and in the plugin that halts
+// the console. Does nothing in the app.
+void heapGuard(size_t need = 0);
+
 // Buffers: how many exist, and memory use for the log.
 int bufLive();
 std::string memoryReport();
@@ -157,8 +215,8 @@ struct Buf {
 };
 namespace zipstream { struct Stream; }
 struct Pump {
-  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP } mode = NONE;
-  std::string mem; size_t memPos = 0;
+  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP, SEND_GEN } mode = NONE;
+  std::string mem; size_t memPos = 0;  // SEND_MEM: what to send. RECV_FILE: first bytes still waiting for a buffer
   vfs::FileRef file;
   int64_t nextOff = 0;          // next file offset to read/write
   int64_t remaining = -1;       // bytes still to schedule (-1: until EOF / peer close)
@@ -167,9 +225,15 @@ struct Pump {
   std::deque<std::shared_ptr<Buf>> q;  // in file order
   TransferRef stat;
   int64_t moved = 0;
+  int boostFd = -1; bool boostTried = false, boostLarge = false; double boostIdleSince = 0;  // this socket has the larger buffers
+  void boost(int fd); void boostIdle(); void boostTick(); void boostClosed();
   std::shared_ptr<zipstream::Stream> zip;  // SEND_ZIP (nextOff/remaining count stream bytes)
 
   void sendMem(std::string s);
+  // Sends what g produces, piece by piece: it runs on the disk pool, puts the
+  // next piece in its argument and returns whether there may be more.
+  using Gen = std::function<bool(std::string&)>;
+  void sendGen(Gen g);
   void sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st);
   void sendZip(std::shared_ptr<zipstream::Stream> z, TransferRef st);
   void recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre = nullptr, size_t preLen = 0);
@@ -182,6 +246,20 @@ struct Pump {
   bool busy() const;            // disk jobs in flight
   bool active() const { return mode != NONE; }
   bool finished() const;
+  ~Pump() { reset(); boostClosed(); }
+private:
+  bool waiting = false;         // in line for a buffer (q is empty)
+  bool parked = false;          // gave its buffers up; goes on when the client reads
+  double lastGo = 0;            // when bytes last moved, or it got a buffer
+  struct GenOut { std::string s; bool more = false, failed = false; };
+  std::shared_ptr<Gen> gen; JobRef genJob; std::shared_ptr<GenOut> genOut;
+  std::shared_ptr<Buf> take();  // a buffer for this pump, or nullptr
+  void stopWaiting();
+  void yieldStalled();
+  void drop(bool front);
+  void takePre();               // mem (RECV_FILE) into a buffer
+public:
+  bool inLine() const { return waiting; }
 };
 
 // ------------------------------------------------------------------ net loop
