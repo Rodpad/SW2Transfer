@@ -45,13 +45,16 @@ bool copyFile(OpJob& j, const std::string& from, const std::string& to) {
   int64_t size = vfs::size(in.get());
   auto out = vfs::openWrite(to, vfs::TRUNC_FORCE, size, err);
   if (!out) { j.error = to + ": " + err; return false; }
-  std::vector<char> buf(SW2_COPY_BUF);
+  CardBuf buf;
   for (int64_t off = 0; off < size;) {
     if (j.cancel) { j.error = "cancelled"; return false; }
-    size_t n = (size_t)std::min<int64_t>(buf.size(), size - off);
-    int64_t got = vfs::read(in.get(), off, buf.data(), n);
+    size_t room;
+    char* const data = buf.get(room);
+    size_t n = (size_t)std::min<int64_t>((int64_t)room, size - off);
+    int64_t got = vfs::read(in.get(), off, data, n);
     if (got <= 0) { j.error = "read failed: " + from; return false; }
-    if (!vfs::write(out.get(), off, buf.data(), (size_t)got)) { j.error = "write failed (card full?): " + to; return false; }
+    if (!vfs::write(out.get(), off, data, (size_t)got)) { j.error = "write failed (card full?): " + to; return false; }
+    buf.done();
     off += got; j.done += got;
     if (j.stat) { j.stat->bytes += got; j.stat->lastActive = nowSec(); }
   }
@@ -82,13 +85,16 @@ bool checksumFile(OpJob& j) {
   int64_t size = vfs::size(in.get());
   j.total = size;
   auth::Sha256Stream h;
-  std::vector<char> buf(SW2_COPY_BUF);
+  CardBuf buf;
   for (int64_t off = 0; off < size;) {
     if (j.cancel) { j.error = "cancelled"; return false; }
-    size_t n = (size_t)std::min<int64_t>(buf.size(), size - off);
-    int64_t got = vfs::read(in.get(), off, buf.data(), n);
+    size_t room;
+    char* const data = buf.get(room);
+    size_t n = (size_t)std::min<int64_t>((int64_t)room, size - off);
+    int64_t got = vfs::read(in.get(), off, data, n);
     if (got <= 0) { j.error = "The file couldn't be read. It may be in use, so try again later."; return false; }
-    h.update(buf.data(), (size_t)got);
+    h.update(data, (size_t)got);
+    buf.done();
     off += got; j.done += got;
     if (j.stat) { j.stat->bytes += got; j.stat->lastActive = nowSec(); }
   }
@@ -213,6 +219,11 @@ void opsCancelAll() {
   for (auto& j : queue) { j->cancel = true; j->error = "cancelled"; j->state = OpJob::FAILED; }
   queue.clear();
   for (auto& j : all) if (j->state == OpJob::RUNNING) j->cancel = true;
+}
+
+void opsReady() {
+  std::lock_guard<std::mutex> lk(mu);
+  if (!worker.joinable() && !quit) worker.start(run);
 }
 
 void opsStop() {

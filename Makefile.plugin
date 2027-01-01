@@ -25,6 +25,9 @@ TARGET      := sw2transfer-plugin
 CORE        := sw2transfer-core
 BUILD       := build-plugin
 APP_VERSION := $(shell sed -n 's/^APP_VERSION[[:space:]]*:=[[:space:]]*//p' Makefile)
+ifneq ($(strip $(TEST)),)  # (see Makefile)
+  APP_VERSION := $(APP_VERSION)-test$(TEST)
+endif
 
 # The whole plugin stays under 16 MB: a 14 MB heap (plugin/wrapper_main.cpp)
 # holds the wrapper's 512 KB, the core's code (0.8 MB), the 4 MB socket pool
@@ -58,10 +61,32 @@ CXXFLAGS := -I$(KAIHEN)/include $(CXXFLAGS)
 LIBDIRS  := -L$(KAIHEN)/build $(LIBDIRS)
 endif
 
-SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp
-OFILES   := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/assets.o
+SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp plugin/popups.cpp plugin/popup_card.cpp
+OFILES   := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/assets.o $(BUILD)/notify.o $(BUILD)/third_party/zstd/zstd.o
 WRAPPER_OFILES := $(BUILD)/plugin/wrapper_main.o $(BUILD)/plugin/wrapper_entry.o
 ASSETS   := romfs/web/index.html romfs/web/favicon.png tools/sw2xfer.py
+
+# The popups: sw2-notify-lib. It is built with its two questions about
+# how the program was started answered by plugin/popups.cpp (see there), and
+# as one object that only has its notify* functions, as its own Makefile does.
+NOTIFY   := third_party/sw2-notify-lib
+NOTIFY_SRCS := $(wildcard $(NOTIFY)/src/*.c)
+NOTIFY_OFILES := $(patsubst %.c,$(BUILD)/%.o,$(NOTIFY_SRCS))
+NOTIFY_CFLAGS := -std=gnu11 -g -Wall -Os -ffunction-sections -fdata-sections $(ARCH) -D__SWITCH__ -D__SWITCH2__ -DNDEBUG \
+            -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -DenvIsNso=sw2NotifyIsPlugin -DenvHasHeapOverride=sw2NotifyHeapOverride \
+            -I$(NOTIFY)/include -isystem $(NOTIFY)/third_party -I$(LIBNX)/include -I$(PORTLIBS_SWITCH2)/include
+ifneq ($(strip $(KAIHEN)),)
+NOTIFY_CFLAGS := -I$(KAIHEN)/include $(NOTIFY_CFLAGS)
+endif
+$(BUILD)/$(NOTIFY)/src/image.o: NOTIFY_CFLAGS += -O2
+CXXFLAGS += -I$(NOTIFY)/include
+
+# Compressed transfers (sw2xfer.py --zstd): only what level 1 needs, to keep the
+# core small. Its memory: a decoder of 0.2 MB, and one of the shared 1 MB
+# buffers while a compressed download runs (see ZPack in source/net.cpp).
+CXXFLAGS += -DSW2_ZSTD
+ZSTD_OPTIONS := -DZSTD_DISABLE_ASM -DZSTD_STRIP_ERROR_STRINGS $(foreach s,DFAST GREEDY LAZY LAZY2 BTLAZY2 BTOPT BTULTRA,-DZSTD_EXCLUDE_$(s)_BLOCK_COMPRESSOR)
 
 .PHONY: all clean stamp
 all: stamp
@@ -81,6 +106,20 @@ $(BUILD)/%.o: %.cpp Makefile.plugin
 	@mkdir -p $(dir $@)
 	@echo $(notdir $<)
 	@$(CXX) -MMD -MP $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/$(NOTIFY)/%.o: $(NOTIFY)/%.c Makefile.plugin
+	@mkdir -p $(dir $@)
+	@$(CC) -MMD -MP $(NOTIFY_CFLAGS) -c $< -o $@
+
+$(BUILD)/third_party/zstd/zstd.o: third_party/zstd/zstd.c Makefile.plugin
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) -g -w -O2 -ffunction-sections -fdata-sections $(ARCH) -DNDEBUG $(ZSTD_OPTIONS) -c $< -o $@
+
+$(BUILD)/notify.o: $(NOTIFY_OFILES)
+	@echo sw2-notify-lib
+	@$(CC) -nostdlib -r $^ -o $@
+	@$(OBJCOPY) --wildcard --keep-global-symbol='notify*' $@
 
 $(BUILD)/%.o: %.S Makefile.plugin
 	@mkdir -p $(dir $@)
@@ -109,4 +148,4 @@ $(TARGET).nso: $(BUILD)/$(TARGET).elf
 clean:
 	@rm -rf $(BUILD) $(TARGET).nso $(CORE).nro
 
--include $(OFILES:.o=.d) $(WRAPPER_OFILES:.o=.d)
+-include $(NOTIFY_OFILES:.o=.d) $(OFILES:.o=.d) $(WRAPPER_OFILES:.o=.d)

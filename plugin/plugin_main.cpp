@@ -19,6 +19,7 @@
 #include "ops.h"
 #include "auth.h"
 #include "zipstream.h"
+#include "popups.h"
 #include <switch.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -299,7 +300,7 @@ int main(int argc, char** argv) {
   sleepwatch::start();
   for (;;) {
     if (exitAsked()) { logf("kaiHEN asked the plugin to exit"); break; }
-    if (g_asleep) { idleMs(-1); continue; }  // nothing at all until the console wakes (or kaiHEN asks to exit)
+    if (g_asleep) { popups::hide(); idleMs(-1); continue; }  // nothing at all until the console wakes (or kaiHEN asks to exit)
     // Logged once awake (no SD card work on the way to sleep), and quick changes
     // together, in one line every 10 seconds at most.
     if (int n = sleepwatch::sleeps; n != sleepsSeen) {
@@ -313,6 +314,7 @@ int main(int argc, char** argv) {
     if (Result e = sleepwatch::error.exchange(0)) logf("sleep: 0x%x; from here on the plugin serves all the time", e);
     if (g_pauseRequested) {
       g_pauseRequested = false;
+      popups::hide();
       sleepMs(300);  // the answer leaves first
       serverStop();
       serving = false;
@@ -331,6 +333,7 @@ int main(int argc, char** argv) {
       std::string err;
       serving = serverStart(cfg, makeHttpConn, err, makeFtpConn);
       if (serving) {
+        opsReady();
         logf(paused ? "the app closed: serving again, HTTP %d" : "serving: HTTP %d", cfg.httpPort);
         if (paused) { auth::init(SETTINGS); settingsSeen = settingsTime(SETTINGS); }  // the password may have changed in the app
         paused = false;
@@ -349,6 +352,7 @@ int main(int argc, char** argv) {
     if (g_asleep) continue;
     if (g_connections > 0) lastBusy = nowSec();
     vfs::reap();
+    popups::tick();
     if (++tick % 4 == 0) {
       zipstream::reap();
       // Forgets finished transfers. (Copies and checksums run with nobody connected.)
@@ -371,6 +375,7 @@ int main(int argc, char** argv) {
   // Transfers in progress are cancelled (unfinished uploads removed) while
   // the server still runs, so their connections see it and close.
   sleepwatch::stop();  // first: from here on it could not answer the console in time
+  popups::stop();  // before leave(): its thread and its display use this core's memory
   if (!g_exitAsked) sleepMs(300);
   if (serving) {
     cancelAll("stop");

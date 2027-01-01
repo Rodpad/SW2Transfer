@@ -64,6 +64,12 @@ bool rename(const std::string& from, const std::string& to, std::string& err);
 int64_t freeSpace();  // -1 if unknown
 // The read-only views beside the SD card (sysfs.h): every change is refused.
 bool readOnly(const std::string& path);
+// ---- file names Switch 2 can't store properly
+// Switch 2 reads a file name's UTF-8 bytes as Shift-JIS: a name with any
+// non-ASCII character is stored garbled ("Link’s" becomes "Link窶冱" on a
+// computer) and left out of every folder list, and some are refused
+// (2002-0001). Tested 2026-12-31 on kaiHEN 1.0.0.
+bool needsPlainName(const std::string& name);       // any byte >= 0x80
 extern void (*logHook)(const char*);
 
 }  // namespace vfs

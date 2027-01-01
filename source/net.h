@@ -58,14 +58,25 @@ std::vector<std::string> recentLog(int n);
 void setLogFile(const char* path);
 // Must run before the SD card is unmounted (fsdevUnmountAll/fsExit) in any
 // code that returns instead of ending its process: the plugin core does
-// (plugin_main.cpp, leave()). A log file still open then is closed at exit,
-// after FS, and that halts the console.
+// (plugin_main.cpp, leave()). A line written to the file after FS has gone
+// halts the console.
 void closeLogFile();
 // Keeps the last run's log as prev (one generation) and starts path empty, so a
 // crash or hang is still readable after the console restarts.
 void rotateLog(const char* path, const char* prev);
 
 // ------------------------------------------------------------------ stats
+// How fast something moves, from its running total: an average that forgets
+// old samples over about tau seconds.
+struct Rate {
+  double t = 0, v = 0, start = 0, sum = 0, weight = 0;
+  void add(double now, double value, double tau);
+  double get() const { return weight > 0 ? sum / weight : 0; }
+  double eta(double left) const;  // seconds, -1: can't say (yet)
+};
+// "4 min 10 s", or "" when there is no estimate (seconds below 0).
+void etaText(double seconds, char* out, size_t n);
+
 // One entry per file and direction, shared by all connections moving it.
 struct Transfer {
   uint64_t id = 0;       // unique in this process (the app's UI mode follows rows by it)
@@ -81,12 +92,38 @@ struct Transfer {
   double started = 0, lastActive = 0;
   // UI-side smoothing
   int64_t uiLastBytes = 0; double uiSpeed = 0;
+  Rate uiRate;             // for its ETA
+  // The queue it is part of (see QueueInfo; 0: none yet), and how much of it has been counted there.
+  uint64_t queue = 0; int64_t queueSeen = 0;
 };
 using TransferRef = std::shared_ptr<Transfer>;
 TransferRef transferAttach(const std::string& path, bool upload, int64_t total, const char* via = "");
 void transferDetach(const TransferRef& t);
 std::vector<TransferRef> transfersActive(double keepSec);  // active or recent
 extern std::atomic<int64_t> g_bytesUp, g_bytesDown;
+
+// The queue: everything clients are transferring, added together. A queue
+// lives in its client (the web page, sw2xfer.py), which sends its totals with
+// each request: ?queue=id.report.files.left.failed.bytes.done (report counts up;
+// bytes and done are of the original files), and POST /api/queue with the same
+// when nothing else goes out, or, with &end=finished|cancelled|failed, at its
+// end. The bytes moved are counted here. FTP and older clients say nothing
+// about what is still to come. Copies and checksums on the card don't count.
+struct QueueInfo {
+  enum State { NONE, RUNNING, FINISHED, CANCELLED, FAILED } state = NONE;  // an ended one stays until the next starts
+  uint64_t id = 0;                 // changes when a new queue starts
+  bool receiving = false, sending = false;
+  double speed = 0;                // bytes per second, both directions
+  int64_t done = 0, total = -1;    // -1: not known
+  int files = -1, filesLeft = -1;  // -1: not known
+  int filesDone = 0, filesFailed = 0;
+  double eta = -1;                 // seconds, -1: not known
+  double seconds = 0;              // since it started (its whole length once ended)
+  double endedAgo = -1;            // seconds since it ended, -1 while it runs
+};
+QueueInfo queueInfo() noexcept;  // never allocates: safe anywhere in the plugin
+void queueReport(const std::string& report, const std::string& end = "");
+void queueTag(const TransferRef& t, const std::string& report);  // t is part of that queue
 
 // Cancel all: every transfer running now is stopped, on every device.
 // Clients tag each file's requests with an id (?x=...); ids seen before a
@@ -212,7 +249,50 @@ struct Buf {
   std::vector<uint32_t> crcs;
   std::string err;
   bool posted = false;
+#ifdef SW2_ZSTD
+  // One block of a compressed upload (Pump::recvZstd): what is stored in data,
+  // and what it becomes. zstored 0: its header has not come yet.
+  // (Downloads: zraw is what the buffer's compressed bytes stand for, zskip how
+  // many of them the client already has.)
+  uint32_t zstored = 0, zraw = 0, zskip = 0;
+  bool zplain = false;  // sent as it is (it didn't get smaller)
+#endif
 };
+// A buffer for work on the card (copies, checksums), asked for before each step
+// and handed back after it. The plugin's heap is small and in ever more pieces
+// the longer it runs, so a big block may not be there: it lends a transfer
+// buffer while no transfer waits for one, and else uses the biggest block it
+// can get. get() throws std::bad_alloc when there is none at all.
+class CardBuf {
+ public:
+  ~CardBuf() { done(); }
+  char* get(size_t& size);
+  void done();
+ private:
+  std::shared_ptr<Buf> lent_;
+  std::unique_ptr<char[]> own_;
+  size_t ownSize_ = 0;
+};
+#ifdef SW2_ZSTD
+// Where uploads spend their time on the SD card threads, since the start
+// (GET /api/zstats): the test tool takes the difference over a transfer.
+struct ZStats {
+  std::atomic<int64_t> blocks{0}, plainBlocks{0}, wireBytes{0}, rawBytes{0}, decodeNs{0}, writeNs{0}, writeBytes{0};
+  // Compressed downloads: blocks made, what they held and became, and the time to read and to compress them.
+  std::atomic<int64_t> outBlocks{0}, outPlainBlocks{0}, outRawBytes{0}, outWireBytes{0}, encodeNs{0}, readNs{0};
+};
+// What compressing downloads needs (a zstd context and a small output buffer),
+// all inside one transfer buffer. nullptr: no buffer to spare now, or too
+// little memory; the download then goes as it is.
+struct ZPack;
+std::shared_ptr<ZPack> zstdPacker();
+void zstdStart();  // the decoder for uploads, allocated once (0.2 MB)
+// Uploads: the largest block, before compression. It is unpacked inside the
+// buffer it arrived in (from its end towards its start), which takes 128 KB of
+// room beside the block: no second buffer.
+enum { ZBLOCK = CHUNK - (128 << 10) };
+extern ZStats g_zstats;
+#endif
 namespace zipstream { struct Stream; }
 struct Pump {
   enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP, SEND_GEN } mode = NONE;
@@ -237,6 +317,16 @@ struct Pump {
   void sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st);
   void sendZip(std::shared_ptr<zipstream::Stream> z, TransferRef st);
   void recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, const char* pre = nullptr, size_t preLen = 0);
+#ifdef SW2_ZSTD
+  // sendFile, compressed on the way: an HTTP chunked body (the size isn't known
+  // before) of blocks as uploads use them, each of up to 256 KB of the file.
+  void sendZstd(std::shared_ptr<ZPack> z, vfs::FileRef f, int64_t off, int64_t len, TransferRef st);
+  // Receives an upload compressed in independent blocks of up to ZBLOCK bytes:
+  // each is an 8-byte header (little endian: stored length, with bit 31 set
+  // when the data is not compressed; original length), then the data. wireLen:
+  // the bytes to come, headers included. rawLen: what they become, at off.
+  void recvZstd(vfs::FileRef f, int64_t off, int64_t wireLen, int64_t rawLen, TransferRef st, const char* pre, size_t preLen);
+#endif
   void reset();
   short events() const;         // POLLIN / POLLOUT wanted on the socket
   // Returns false on socket error/peer close where it matters.
@@ -258,6 +348,15 @@ private:
   void yieldStalled();
   void drop(bool front);
   void takePre();               // mem (RECV_FILE) into a buffer
+#ifdef SW2_ZSTD
+  bool zstd = false;            // RECV_FILE: the data comes in compressed blocks
+  uint8_t zhdr[8]; size_t zhave = 0;  // the current block's header, as far as it has come
+  std::shared_ptr<ZPack> zpack;  // SEND_FILE: what compresses the data on its way out
+  uint32_t zskip = 0;           // how much of the next buffer the client already has
+  int64_t zrawLeft = 0;         // what the blocks still to come must add up to
+  size_t zWant(const std::shared_ptr<Buf>& b, char*& dst);
+  void zGot(const std::shared_ptr<Buf>& b, size_t n);
+#endif
 public:
   bool inLine() const { return waiting; }
 };

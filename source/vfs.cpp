@@ -260,6 +260,12 @@ static bool nRename(const std::string& from, const std::string& to, std::string&
 int64_t freeSpace() { struct statvfs s; if (statvfs(root.c_str(), &s)) return -1; return (int64_t)s.f_bavail * s.f_frsize; }
 #endif
 
+// ---------------------------------------------------------------- plain names (vfs.h)
+bool needsPlainName(const std::string& name) {
+  for (unsigned char c : name) if (c >= 0x80) return true;
+  return false;
+}
+
 // ---------------------------------------------------------------- common
 // The read-only sources (/:firmware, /:nand, /:gamecard) go to sysfs;
 // nothing in them may change.

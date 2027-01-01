@@ -29,6 +29,9 @@ std::shared_ptr<OpJob> opsCopy(const std::string& from, const std::string& to, s
 // cannot start.
 std::shared_ptr<OpJob> opsChecksum(const std::string& path, std::string& err);
 std::vector<std::shared_ptr<OpJob>> opsJobs();
+// Starts the background worker now rather than for the first job. (The plugin:
+// later there may be no piece of its heap left that is big enough for its stack.)
+void opsReady();
 void opsStop();
 // Runs fn on the background worker (no detached threads: on the Switch
 // std::thread::detach aborts the app).

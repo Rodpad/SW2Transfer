@@ -15,6 +15,9 @@
 //   GET  /api/search?sid=page&progress=1         how far that page's search has got: {"running","folders","found"}
 //   GET  /api/speed?bytes=N        N zero bytes from memory (network test, no SD access)
 //   PUT  /api/speed                body read and dropped (network test, nothing written)
+//   POST /api/queue?queue=...[&end=finished|cancelled|failed]   how far the client's queue is (see QueueInfo in net.h;
+//                                  a trailing ".w" means it waits for its user to answer a question: no estimate);
+//                                  /ul, /dl and /zip requests take the same queue=
 //
 // A multi-connection upload is create + many PUTs at different offsets on
 // separate connections; a download is many ranged GETs. Keep-alive is used.
@@ -26,6 +29,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <deque>
 #include <map>
 #include <chrono>
 #include <thread>
@@ -137,6 +141,7 @@ bool takeTransferSlot() {
 // text last (tabs and newlines in it become spaces):
 //   S version background bytesUp bytesDown connections uptimeSeconds ftpPort sockets
 //   T id up copy cancelled bytes total conns peakConns startedAgo activeAgo via path
+//   Q id state receiving sending speed done total files filesLeft filesDone filesFailed eta seconds endedAgo   (QueueInfo)
 //   L logLine
 std::string statusText() {
   auto clean = [](std::string v) { for (auto& c : v) if (c == '\t' || c == '\n' || c == '\r') c = ' '; return v; };
@@ -156,6 +161,11 @@ std::string statusText() {
              x->peakConns.load(), t - x->started, t - x->lastActive);
     out += b + (x->via.empty() ? std::string("-") : x->via) + "\t" + clean(x->path) + "\n";
   }
+  const QueueInfo i = queueInfo();
+  snprintf(b, sizeof b, "Q\t%llu\t%d\t%d\t%d\t%.0f\t%lld\t%lld\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%.1f\n", (unsigned long long)i.id, (int)i.state,
+           i.receiving ? 1 : 0, i.sending ? 1 : 0, i.speed, (long long)i.done, (long long)i.total, i.files, i.filesLeft, i.filesDone,
+           i.filesFailed, i.eta, i.seconds, i.endedAgo);
+  out += b;
   for (auto& l : recentLog(12)) out += "L\t" + clean(l) + "\n";
   return out;
 }
@@ -220,7 +230,9 @@ struct HttpConn : Conn {
 
   void fail(const std::string& why) {
     if (pump.active() && pump.stat && !pump.finished())
-      logf("HTTP %s %s: %s", method.c_str(), vfs::pathOf(pump.file.get()).c_str(), why.c_str());
+      // (a lost connection is a warning: the client may send that part again)
+      logf("%sHTTP %s %s: %s", why == "cancelled" ? "" : why.compare(0, 11, "read failed") == 0 || why.compare(0, 12, "write failed") == 0 ? "ERROR: " : "WARNING: ",
+           method.c_str(), vfs::pathOf(pump.file.get()).c_str(), why.c_str());
     pump.reset();
     dead = true;
   }
@@ -545,9 +557,24 @@ struct HttpConn : Conn {
 #ifdef SW2_PLUGIN
                                              ",\"background\":true" +
 #endif
+#ifdef SW2_ZSTD
+                                             ",\"zstd\":" + std::to_string((int)ZBLOCK) + ",\"zstdDownload\":true" +  // compressed transfers: the largest block
+#endif
                                              "}");
       return finishRequest();
     }
+#ifdef SW2_ZSTD
+    if (reqPath == "/api/zstats") {
+      auto& s = g_zstats;
+      char b[800];
+      snprintf(b, sizeof b, "{\"ok\":true,\"blocks\":%lld,\"plainBlocks\":%lld,\"wireBytes\":%lld,\"rawBytes\":%lld,\"decodeNs\":%lld,\"writeNs\":%lld,\"writeBytes\":%lld,"
+               "\"outBlocks\":%lld,\"outPlainBlocks\":%lld,\"outRawBytes\":%lld,\"outWireBytes\":%lld,\"encodeNs\":%lld,\"readNs\":%lld}",
+               (long long)s.blocks, (long long)s.plainBlocks, (long long)s.wireBytes, (long long)s.rawBytes, (long long)s.decodeNs, (long long)s.writeNs, (long long)s.writeBytes,
+               (long long)s.outBlocks, (long long)s.outPlainBlocks, (long long)s.outRawBytes, (long long)s.outWireBytes, (long long)s.encodeNs, (long long)s.readNs);
+      respond(200, "application/json", b);
+      return finishRequest();
+    }
+#endif
     if (reqPath == "/api/list") {
       std::string path = vfs::resolve("/", q("path"));
       // Listing goes through the disk pool so a big folder never stalls others,
@@ -627,52 +654,97 @@ struct HttpConn : Conn {
         st.running = !pat.empty();
       }
       drainBody();
-      async([path, pat, sid, exact, gen](bool ka) {
-        auto stale = [&] { std::lock_guard<std::mutex> lk(g_searchMu); auto it = g_searchGen.find(sid); return it == g_searchGen.end() || it->second.gen != gen; };
+      // Sent in pieces, like a listing: one long answer needs one long free piece
+      // of memory, which the plugin no longer has after a while.
+      struct Search {
+        std::string path, pat, sid, glob, want, stop;
+        bool exact = false, first = true, ended = false;
+        uint64_t gen = 0;
+        size_t found = 0, folders = 0;
+        std::chrono::steady_clock::time_point t0;
+        std::deque<std::string> todo;        // folders still to look in
+        std::string dir;                     // the one being read
+        std::shared_ptr<vfs::Lister> l;
+        std::vector<vfs::Entry> ents; size_t at = 0;
+        bool stale() { std::lock_guard<std::mutex> lk(g_searchMu); auto it = g_searchGen.find(sid); return it == g_searchGen.end() || it->second.gen != gen; }
         // Progress for the page, and "not running" once this search ends, however it ends.
-        auto note = [&](size_t folders, size_t found, bool running) {
+        void note(bool running) {
           std::lock_guard<std::mutex> lk(g_searchMu);
           auto it = g_searchGen.find(sid);
           if (it != g_searchGen.end() && it->second.gen == gen) { it->second.folders = folders; it->second.found = found; it->second.running = running; }
-        };
-        struct Done { std::function<void()> f; ~Done() { f(); } };
-        if (pat.empty()) return jsonResponse(200, "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"results\":[]}", ka);
-        const std::string glob = exact ? std::string() : "*" + pat + "*", want = lower(pat);
-        auto t0 = std::chrono::steady_clock::now();
-        std::vector<std::string> todo{path};
-        std::string s, err, stop;
-        size_t found = 0, folders = 0;
-        Done done{[&] { note(folders, found, false); }};
-        while (!todo.empty()) {
-          if (stale()) return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
-          if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(SEARCH_MAX_SECONDS)) { stop = "time"; break; }
-          std::string dir = todo.back(); todo.pop_back();
-          auto l = vfs::openList(dir, err);
-          if (!l) {
-            if (dir == path) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
-            continue;  // a folder that can't be read is passed over
-          }
-          folders++;
-          std::vector<vfs::Entry> ents; std::string e2;
-          while (stop.empty() && l->next(ents, e2)) {
-            heapGuard();
-            if (stale()) return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
-          for (auto& e : ents) {
-            std::string full = dir == "/" ? "/" + e.name : dir + "/" + e.name;
-            if (e.dir) todo.push_back(full);
-            if (!(exact ? lower(e.name) == want : globMatch(glob.c_str(), e.name.c_str()))) continue;
-            if (found == SEARCH_MAX_RESULTS) { stop = "results"; break; }
-            s += std::string(found++ ? "," : "") + "{\"path\":" + jsonStr(full) + ",\"dir\":" + (e.dir ? "true" : "false") + ",\"size\":" + std::to_string(e.size) +
-                 ",\"created\":" + std::to_string(e.created) + ",\"modified\":" + std::to_string(e.modified) + (vfs::readOnly(full) ? ",\"ro\":true" : "") + "}";
-          }
-          }
-          if (!stop.empty()) break;
-          note(folders, found, true);
         }
-        logf("HTTP search for %s%s%s in %s: %zu found in %zu folder(s)%s", exact ? "\"" : "", pat.c_str(), exact ? "\"" : "", path.c_str(), found, folders,
-             stop.empty() ? "" : stop == "time" ? " (stopped: time limit)" : " (stopped: result limit)");
-        return jsonResponse(200, "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"folders\":" + std::to_string(folders) +
-                                 (stop.empty() ? "" : ",\"stopped\":\"" + stop + "\"") + ",\"results\":[" + s + "]}", ka);
+        ~Search() { if (!ended) note(false); }
+        bool late() { return std::chrono::steady_clock::now() - t0 > std::chrono::seconds(SEARCH_MAX_SECONDS); }
+        // Adds results until s is long enough. false: that was the end.
+        bool fill(std::string& s) {
+          while (stop.empty()) {
+            if (at < ents.size()) {
+              if (s.size() > 12000) return true;
+              const vfs::Entry& e = ents[at++];
+              std::string full = dir == "/" ? "/" + e.name : dir + "/" + e.name;
+              if (e.dir) todo.push_back(full);
+              if (!(exact ? lower(e.name) == want : globMatch(glob.c_str(), e.name.c_str()))) continue;
+              if (found == SEARCH_MAX_RESULTS) { stop = "results"; break; }
+              found++;
+              if (!first) s += ",";
+              first = false;
+              s += "{\"path\":" + jsonStr(full) + ",\"dir\":" + (e.dir ? "true" : "false") + ",\"size\":" + std::to_string(e.size) +
+                   ",\"created\":" + std::to_string(e.created) + ",\"modified\":" + std::to_string(e.modified) + (vfs::readOnly(full) ? ",\"ro\":true" : "") + "}";
+              continue;
+            }
+            heapGuard();
+            if (stale()) { stop = "replaced"; break; }
+            std::string err;
+            if (l) {
+              at = 0;
+              if (l->next(ents, err)) continue;
+              ents.clear(); l.reset();
+              note(true);
+            }
+            if (todo.empty()) break;
+            if (late()) { stop = "time"; break; }
+            dir = std::move(todo.back()); todo.pop_back();
+            l = vfs::openList(dir, err);  // a folder that can't be read is passed over
+            if (l) folders++;
+          }
+          l.reset(); ended = true;
+          note(false);
+          logf("HTTP search for %s%s%s in %s: %zu found in %zu folder(s)%s", exact ? "\"" : "", pat.c_str(), exact ? "\"" : "", path.c_str(), found, folders,
+               stop.empty() ? "" : stop == "time" ? " (stopped: time limit)" : stop == "results" ? " (stopped: result limit)" : " (stopped: a newer search)");
+          s += "],\"folders\":" + std::to_string(folders) + (stop.empty() ? "" : ",\"stopped\":\"" + stop + "\"") + "}";
+          return false;
+        }
+      };
+      auto more = std::make_shared<Pump::Gen>();
+      jobMore = more;
+      async([path, pat, sid, exact, gen, more](bool ka) {
+        if (pat.empty()) return jsonResponse(200, "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"results\":[]}", ka);
+        auto f = std::make_shared<Search>();
+        f->path = f->dir = path; f->pat = pat; f->sid = sid; f->exact = exact; f->gen = gen;
+        f->glob = "*" + pat + "*"; f->want = lower(pat);
+        f->t0 = std::chrono::steady_clock::now();
+        std::string err;
+        f->l = vfs::openList(path, err);
+        if (!f->l) return jsonResponse(404, "{\"ok\":false,\"error\":" + jsonStr(err) + (err.find(sysfs::NEEDS_APP) != std::string::npos ? ",\"needsApp\":true" : "") + "}", ka);
+        f->folders = 1;
+        std::string s = "{\"ok\":true,\"path\":" + jsonStr(path) + ",\"results\":[";
+        if (!f->fill(s)) {
+          if (f->stop == "replaced") return jsonResponse(409, "{\"ok\":false,\"error\":\"search replaced by a newer one\"}", ka);
+          return jsonResponse(200, std::move(s), ka);
+        }
+        auto chunk = [ka](std::string& t) {
+          if (!ka) return;  // (no chunks: the answer ends where the connection does)
+          char h[24]; snprintf(h, sizeof h, "%zx\r\n", t.size());
+          t.insert(0, h); t += "\r\n";
+        };
+        *more = [f, chunk, ka](std::string& t) {
+          const bool go = f->fill(t);
+          chunk(t);
+          if (!go && ka) t += "0\r\n\r\n";
+          return go;
+        };
+        chunk(s);
+        return headString(200, "application/json", -1, ka, "") + s;
       });
       return;
     }
@@ -718,9 +790,13 @@ struct HttpConn : Conn {
       int64_t size = q("size").empty() ? 0 : atoll(q("size").c_str());
       drainBody();
       async([path, size](bool ka) {
-        if (!vfs::mkdirs(vfs::parentOf(path))) return jsonResponse(500, "{\"ok\":false,\"error\":\"cannot create folder\"}", ka);
+        if (!vfs::mkdirs(vfs::parentOf(path))) {
+          logf("ERROR: could not receive %s: its folder could not be created", path.c_str());
+          return jsonResponse(500, "{\"ok\":false,\"error\":\"cannot create folder\"}", ka);
+        }
         std::string err;
         auto f = vfs::openWrite(path, vfs::TRUNC_FORCE, size, err);
+        if (!f) logf("ERROR: could not receive %s: %s", path.c_str(), err.c_str());
         if (!f) return jsonResponse(500, "{\"ok\":false,\"error\":" + jsonStr(err) + "}", ka);
         logf("HTTP create %s (%lld bytes)", path.c_str(), (long long)size);
         return jsonResponse(200, "{\"ok\":true}", ka);
@@ -731,6 +807,12 @@ struct HttpConn : Conn {
       drainBody();
       cancelAll("web/command");
       logf("cancel: answering");
+      respond(200, "application/json", "{\"ok\":true}");
+      return finishRequest();
+    }
+    if (method == "POST" && reqPath == "/api/queue") {
+      drainBody();
+      queueReport(q("queue"), q("end"));
       respond(200, "application/json", "{\"ok\":true}");
       return finishRequest();
     }
@@ -820,9 +902,11 @@ struct HttpConn : Conn {
 
   void download(const std::string& path) {
     std::string err;
-    if (vfs::stat(path) != vfs::FILE_) { error(404, "not found"); return finishRequest(); }
+    if (vfs::stat(path) != vfs::FILE_) {
+      if (method == "GET") logf("ERROR: could not send %s: not found", path.c_str());  // (HEAD: a client asking whether it exists)
+      error(404, "not found"); return finishRequest(); }
     auto f = vfs::openRead(path, err);
-    if (!f) { error(404, err); return finishRequest(); }
+    if (!f) { logf("ERROR: could not send %s: %s", path.c_str(), err.c_str()); error(404, err); return finishRequest(); }
     int64_t size = vfs::size(f.get());
     int64_t from = 0, to = size - 1;
     bool ranged = false;
@@ -845,11 +929,28 @@ struct HttpConn : Conn {
     std::string extra;
     if (ranged) extra += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" + std::to_string(size) + "\r\n";
     if (q("dl") == "1") extra += "Content-Disposition: attachment; filename=\"" + vfs::baseName(path) + "\"\r\n";
+#ifdef SW2_ZSTD
+    // z=1: the client takes the range compressed, in the blocks uploads use. The
+    // answer says whether it is (X-SW2-Zstd). A client's level (zl) is not
+    // followed: level 1 keeps up with the network and needs the least memory.
+    if (q("z") == "1" && method == "GET" && len > 0 && keepAlive) {  // (keepAlive: the body is chunked)
+      if (auto z = zstdPacker()) {
+        respondHead(ranged ? 206 : 200, "application/octet-stream", -1, extra + "X-SW2-Zstd: 1\r\nX-SW2-Raw: " + std::to_string(len) + "\r\n");
+        pump.sendZstd(std::move(z), f, from, len, transferAttach(path, false, size, via()));
+        epoch = g_cancelEpoch;
+        state = SENDING;
+        queueTag(pump.stat, q("queue"));
+        return;
+      }
+    }
+#endif
     respondHead(ranged ? 206 : 200, "application/octet-stream", len, extra);
     if (method == "HEAD" || len == 0) return finishRequest();
-    pump.sendFile(f, from, len, transferAttach(path, false, size, via()));
+    // One byte of a larger file: a client asking whether it can be read, not a transfer.
+    pump.sendFile(f, from, len, len == 1 && size > 1 ? nullptr : transferAttach(path, false, size, via()));
     epoch = g_cancelEpoch;
     state = SENDING;
+    queueTag(pump.stat, q("queue"));
   }
 
   // GET /zip/<token>/<name>: a zip prepared by /api/zip.
@@ -873,6 +974,7 @@ struct HttpConn : Conn {
                  transferAttach((z->base == "/" ? "/" : z->base + "/") + name, false, z->total, via()));
     epoch = g_cancelEpoch;
     state = SENDING;
+    queueTag(pump.stat, q("queue"));
   }
 
   void upload(const std::string& path) {
@@ -881,7 +983,16 @@ struct HttpConn : Conn {
     putLen = atoll(cl.c_str());
     putOff = q("offset").empty() ? 0 : atoll(q("offset").c_str());
     int64_t total = q("total").empty() ? -1 : atoll(q("total").c_str());
+#ifdef SW2_ZSTD
+    // z=1&raw=N: the body is compressed blocks (Pump::recvZstd) that become N bytes.
+    const bool z = q("z") == "1";
+    const int64_t wire = putLen;
+    if (z) putLen = std::max<int64_t>(0, atoll(q("raw").c_str()));
+#else
+    const int64_t wire = putLen;
+#endif
     if (vfs::stat(vfs::parentOf(path)) != vfs::DIR_ && !vfs::mkdirs(vfs::parentOf(path))) {
+      logf("ERROR: could not receive %s: its folder could not be created", path.c_str());
       keepAlive = false; error(500, "no such folder"); return finishRequest();
     }
     std::string err;
@@ -889,13 +1000,18 @@ struct HttpConn : Conn {
     // upload (replaces the file); with an offset it writes in place.
     bool whole = q("offset").empty();
     auto f = vfs::openWrite(path, whole ? vfs::TRUNC_FORCE : vfs::TRUNC_NO, whole ? putLen : -1, err);
-    if (!f) { keepAlive = false; error(500, err); return finishRequest(); }
+    if (!f) { logf("ERROR: could not receive %s: %s", path.c_str(), err.c_str()); keepAlive = false; error(500, err); return finishRequest(); }
     if (lower(header("expect")) == "100-continue") out += "HTTP/1.1 100 Continue\r\n\r\n";
-    size_t pre = (size_t)std::min<int64_t>(std::min<int64_t>((int64_t)in.size(), putLen), CHUNK);
+    size_t pre = (size_t)std::min<int64_t>(std::min<int64_t>((int64_t)in.size(), wire), CHUNK);
+#ifdef SW2_ZSTD
+    if (z) pump.recvZstd(f, putOff, wire, putLen, transferAttach(path, true, total >= 0 ? total : (whole ? putLen : -1), via()), in.data(), pre);
+    else
+#endif
     pump.recvFile(f, putOff, putLen, transferAttach(path, true, total >= 0 ? total : (whole ? putLen : -1), via()), in.data(), pre);
     in.erase(0, pre);
     epoch = g_cancelEpoch;
     state = BODY_PUMP;
+    queueTag(pump.stat, q("queue"));
   }
 };
 

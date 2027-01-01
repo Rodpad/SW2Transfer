@@ -31,6 +31,17 @@ button { cursor: pointer; }
 button:hover { background: var(--hover); }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.primary:hover { filter: brightness(1.08); }
+.namechoices { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+.namechoices button { text-align: left; padding: 10px 14px; }
+.namechoices small { display: block; opacity: .75; margin-top: 2px; }
+#nameBox { width: 100%; font-size: 16px; padding: 10px 12px; margin: 0 0 4px; }
+.nameCount { opacity: .75; margin-top: -4px; }
+.nameradios { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 16px; }
+.nameradios label[hidden] { display: none; }
+.nameradios label { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.nameradios input[type=radio] { margin-top: 4px; width: 18px; height: 18px; flex: none; }
+.nameradios small { display: block; opacity: .75; margin-top: 2px; }
+.nameBad { color: #ff6b6b; margin: 4px 0 0; }
 button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--line)); }
 button.danger:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
 main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
@@ -275,6 +286,29 @@ h2 { font-size: 14px; margin: 0; }
   <p id="dupMsg"></p>
   <div class="pickfoot"><button id="dupCancel">Cancel transfer</button><span class="spacer"></span><button id="dupOverAll">Overwrite all</button><button class="primary" id="dupSkipAll">Skip all</button></div>
 </div></dialog>
+<dialog id="nameDlg"><div class="help">
+  <div class="top"><h2 id="nameTitle"></h2></div>
+  <div id="nameSum">
+    <p id="nameMsg"></p>
+    <p id="nameEx"></p>
+    <div class="namechoices">
+      <button class="primary" id="nameAuto"></button>
+      <button id="nameMore">More options&hellip;</button>
+      <button id="nameCancel"></button>
+    </div>
+  </div>
+  <div id="nameOne" hidden>
+    <p id="nameOneCount" class="nameCount"></p>
+    <div class="nameradios">
+      <label><input type="radio" name="nameChoice" value="rename" id="nameRename"> <span>Rename it to</span></label>
+      <input id="nameBox" type="text" spellcheck="false" autocomplete="off" aria-label="New name">
+      <p id="nameBad" class="nameBad" hidden></p>
+      <label id="nameSkipRow"><input type="radio" name="nameChoice" value="skip" id="nameSkip"> <span>Don't upload it</span></label>
+      <label><input type="radio" name="nameChoice" value="keep" id="nameKeep"> <span><span id="nameKeepLabel"></span><small id="nameKeepNote"></small></span></label>
+    </div>
+    <div class="pickfoot"><button id="nameBack">Back</button><span class="spacer"></span><button class="primary" id="nameNext"></button></div>
+  </div>
+</div></dialog>
 <dialog id="sumDlg"><div class="help">
   <div class="top"><h2 id="sumTitle"></h2></div>
   <p>SHA-256 checksum</p>
@@ -318,6 +352,7 @@ h2 { font-size: 14px; margin: 0; }
     <li>Tick the boxes to work on several items: <b>Download selected</b> saves them (see below), <b>Copy to&hellip;</b> and <b>Move to&hellip;</b> let you click through folders to pick the destination, <b>Delete</b> removes them. The box in the bar ticks everything in the folder.</li>
     <li><b>Password:</b> press &minus; on the Switch to set one. This page then asks for it, and keeps you signed in for 12 hours; <b>Sign out</b> ends it early.</li>
     <li><b>Cancel transfers</b> (under Transfers) stops every transfer and copy, from any device. Unfinished uploads and copies are deleted from the Switch. On the Switch, press X twice; in a terminal, <code>sw2xfer.py cancel</code>.</li>
+    <li><b>File names:</b> the Switch 2 can't read some characters or symbols in file names, such as curly quotes, long dashes or accents. A file with one of them is saved with a garbled name, and you won't see it on your Switch. So when you upload files like that, or type a name like that, you're asked once about all of them, before anything is sent. <b>Automatically rename all</b> gives them plain names (&ldquo;Link&rsquo;s&rdquo; becomes &ldquo;Link's&rdquo;). <b>More options&hellip;</b> lets you type a name, not upload a file, or upload it with its current name, one file at a time. <b>Cancel transfer queue</b> sends none of them. While the question is open, no new upload starts. FTP can't ask, so it refuses these names.</li>
     <li>Copies run on the Switch and show their progress under Transfers. A copy into the same folder is named &ldquo;name copy&rdquo;. Moves are instant and never replace an existing item.</li>
     <li><b>Download selected</b> saves one ticked file as itself. Anything more comes as one zip, with the folders kept: one folder as <code>&lt;folder&gt;.zip</code>, several items as <code>transfer.zip</code>. Your browser keeps the queue, however many files there are, and fetches them over all its connections, then saves the zip once it has everything. Over 3.5 GB, the Switch builds the zip as it sends it instead; that uses one connection, and starts again from the beginning if it is interrupted. If there are too many files for that, you get several zips. A file's own <b>Download</b> button always saves just that file.</li>
   </ul>
@@ -378,6 +413,185 @@ try { localStorage.removeItem("sw2t.conns"); localStorage.removeItem("sw2t.chunk
 
 const enc = (p) => p.split("/").map(encodeURIComponent).join("/");
 const join = (a, b) => (a.endsWith("/") ? a : a + "/") + b;
+
+// ---------------------------------------------------------------- file names Switch 2 can't store
+// Switch 2 reads a name's UTF-8 as Shift-JIS: any non-ASCII character is stored
+// garbled and the file is left out of every folder list (some names are refused).
+// So such names are asked about (plain names: same table as tools/sw2xfer.py).
+const PLAIN_TABLE = new Map("a0= ;a1=!;a2=c;a3=GBP;a4=_;a5=JPY;a6=_;a7=S;a8=;a9=(c);aa=a;ab=';ac=-;ad=;ae=(R);af=;b0=deg;b1=+-;b2=2;b3=3;b4=;b5=u;b6=P;b7=.;b8=;b9=1;ba=o;bb=';bc=1-4;bd=1-2;be=3-4;bf=_;c0=A;c1=A;c2=A;c3=A;c4=A;c5=A;c6=AE;c7=C;c8=E;c9=E;ca=E;cb=E;cc=I;cd=I;ce=I;cf=I;d0=D;d1=N;d2=O;d3=O;d4=O;d5=O;d6=O;d7=x;d8=O;d9=U;da=U;db=U;dc=U;dd=Y;de=Th;df=ss;e0=a;e1=a;e2=a;e3=a;e4=a;e5=a;e6=ae;e7=c;e8=e;e9=e;ea=e;eb=e;ec=i;ed=i;ee=i;ef=i;f0=d;f1=n;f2=o;f3=o;f4=o;f5=o;f6=o;f7=-;f8=o;f9=u;fa=u;fb=u;fc=u;fd=y;fe=th;ff=y;100=A;101=a;102=A;103=a;104=A;105=a;106=C;107=c;108=C;109=c;10a=C;10b=c;10c=C;10d=c;10e=D;10f=d;110=D;111=d;112=E;113=e;114=E;115=e;116=E;117=e;118=E;119=e;11a=E;11b=e;11c=G;11d=g;11e=G;11f=g;120=G;121=g;122=G;123=g;124=H;125=h;126=H;127=h;128=I;129=i;12a=I;12b=i;12c=I;12d=i;12e=I;12f=i;130=I;131=i;132=IJ;133=ij;134=J;135=j;136=K;137=k;138=k;139=L;13a=l;13b=L;13c=l;13d=L;13e=l;141=L;142=l;143=N;144=n;145=N;146=n;147=N;148=n;14a=N;14b=n;14c=O;14d=o;14e=O;14f=o;150=O;151=o;152=OE;153=oe;154=R;155=r;156=R;157=r;158=R;159=r;15a=S;15b=s;15c=S;15d=s;15e=S;15f=s;160=S;161=s;162=T;163=t;164=T;165=t;166=T;167=t;168=U;169=u;16a=U;16b=u;16c=U;16d=u;16e=U;16f=u;170=U;171=u;172=U;173=u;174=W;175=w;176=Y;177=y;178=Y;179=Z;17a=z;17b=Z;17c=z;17d=Z;17e=z;17f=s;1a0=O;1a1=o;1af=U;1b0=u;1c4=DZ;1c5=Dz;1c6=dz;1c7=LJ;1c8=Lj;1c9=lj;1ca=NJ;1cb=Nj;1cc=nj;1cd=A;1ce=a;1cf=I;1d0=i;1d1=O;1d2=o;1d3=U;1d4=u;1d5=U;1d6=u;1d7=U;1d8=u;1d9=U;1da=u;1db=U;1dc=u;1de=A;1df=a;1e0=A;1e1=a;1e6=G;1e7=g;1e8=K;1e9=k;1ea=O;1eb=o;1ec=O;1ed=o;1f0=j;1f1=DZ;1f2=Dz;1f3=dz;1f4=G;1f5=g;1f8=N;1f9=n;1fa=A;1fb=a;200=A;201=a;202=A;203=a;204=E;205=e;206=E;207=e;208=I;209=i;20a=I;20b=i;20c=O;20d=o;20e=O;20f=o;210=R;211=r;212=R;213=r;214=U;215=u;216=U;217=u;218=S;219=s;21a=T;21b=t;21e=H;21f=h;226=A;227=a;228=E;229=e;22a=O;22b=o;22c=O;22d=o;22e=O;22f=o;230=O;231=o;232=Y;233=y;2010=-;2011=-;2012=-;2013=-;2014=-;2015=-;2018=';2019=';201a=';201b=';201c=';201d=';201e=';201f=';2022=-;2026=...;2032=';2033=';2039=';203a=';20ac=EUR;2122=TM;2160=I;2161=II;2162=III;2163=IV;2164=V;2212=-;3000= ;301c=~;30fb=.;ff5e=~".split(";").map((e) => { const i = e.indexOf("="); return [parseInt(e.slice(0, i), 16), e.slice(i + 1)]; }));
+const isPlain = (n) => !/[^\u0000-\u007f]/.test(n);
+function plainName(n) {
+  let out = "", fill = false;
+  for (const ch of n) {
+    const cp = ch.codePointAt(0);
+    let rep;
+    if (cp < 0x80) rep = ch;
+    else if (cp >= 0x300 && cp <= 0x36f) rep = "";
+    else if (cp >= 0xff01 && cp <= 0xff5e) rep = String.fromCharCode(cp - 0xfee0);
+    else rep = PLAIN_TABLE.get(cp);
+    if (rep !== undefined) { out += rep; fill = false; }
+    else if (!fill) { out += "_"; fill = true; }
+  }
+  out = out.replace(/[\\/:*?"<>|]/g, "_");
+  return out || "_";
+}
+let namePrompt = Promise.resolve();  // one prompt at a time
+// While a name question is open (or more are coming), no upload starts: files
+// already being sent finish, and the rest wait until every question is answered.
+let nameHolds = 0;
+function holdForNames(on) {
+  nameHolds += on ? 1 : -1;
+  if (queue) { queue.rate = new Rate(); queue.send(); }  // the Switch learns at once; no estimate while waiting
+  if (!on) wakeUploads();
+}
+// The name prompt. Every name the Switch 2 can't read in an upload is an
+// entry { seg, orig, folder, batch }; askNames shows them all in one prompt
+// and resolves true with entry.value set (the name to use, or null: skip),
+// or false (Cancel transfer queue). Uploads picked while it is open join it.
+// single: a name typed into New folder or Rename (no Skip, Cancel only that).
+let nameGroup = null;
+function askNames(entries, single) {
+  if (!entries.length) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    if (nameGroup && !single && !nameGroup.single) { nameGroup.list.push(...entries); nameGroup.callers.push(resolve); paintName(); return; }
+    namePrompt = namePrompt.then(() => new Promise((done) => {
+      nameGroup = { list: [...entries], callers: [resolve], single, done, mode: "sum", idx: 0 };
+      paintName(); $("nameDlg").showModal();
+    }));
+  });
+}
+// What is still asked about: nothing inside a folder that won't be uploaded.
+const parentOf = (p) => p.slice(0, p.lastIndexOf("/"));
+function nameShown(g) {
+  const skipped = g.list.filter((e) => e.folder && e.choice === "skip");
+  return g.list.filter((e) => !skipped.some((f) => f !== e && f.batch === e.batch && e.orig.startsWith(f.orig + "/")));
+}
+function nameFinish(ok) {
+  const g = nameGroup; if (!g) return;
+  if (ok) {
+    for (const e of g.list) e.value = null;
+    for (const e of nameShown(g)) e.value = e.choice === "skip" ? null : e.choice === "keep" ? e.seg : e.text;
+  }
+  nameGroup = null; $("nameDlg").close();
+  for (const r of g.callers) r(ok);
+  g.done();
+}
+function paintName() {
+  const g = nameGroup; if (!g) return;
+  for (const e of g.list) if (!e.choice) { e.choice = "rename"; e.text = plainName(e.seg); }
+  const shown = nameShown(g), n = shown.length, one = g.mode === "one";
+  $("nameSum").hidden = one; $("nameOne").hidden = !one;
+  if (!one) {
+    const folders = shown.filter((e) => e.folder).length;
+    const noun = n === 1 ? (folders ? "folder" : "file") : folders === n ? "folders" : folders ? "files and folders" : "files";
+    $("nameTitle").textContent = n === 1 ? `Rename this ${noun}?` : `Rename ${n.toLocaleString()} ${noun}?`;
+    $("nameMsg").textContent = `The Switch 2 can't read some of the characters or symbols in ${n === 1 ? "its name" : "their names"}.`;
+    const ex = shown[0];
+    $("nameEx").textContent = `${n === 1 ? "" : "For example, "}\u201c${ex.seg}\u201d will become \u201c${plainName(ex.seg)}\u201d.`;
+    $("nameAuto").textContent = n === 1 ? "Automatically rename" : "Automatically rename all";
+    $("nameCancel").textContent = g.single ? "Cancel" : "Cancel transfer queue";
+    return;
+  }
+  g.idx = Math.min(g.idx, n - 1);
+  const cur = shown[g.idx], what = cur.folder ? "folder" : "file";
+  $("nameTitle").textContent = `What should happen to \u201c${cur.seg}\u201d?`;
+  $("nameOneCount").textContent = `${cur.folder ? "Folder" : "File"} ${(g.idx + 1).toLocaleString()} of ${n.toLocaleString()}`;
+  $("nameOneCount").hidden = n < 2;
+  $("nameBox").value = cur.text; $("nameBad").hidden = true;
+  $("name" + cur.choice[0].toUpperCase() + cur.choice.slice(1)).checked = true;
+  $("nameSkipRow").hidden = !!g.single;
+  $("nameKeepLabel").textContent = g.single ? "Keep its current name" : "Upload it with its current name";
+  $("nameKeepNote").textContent = `You won't see it on your Switch 2. You'll need to put the SD card in a computer to remove it.`;
+  $("nameNext").textContent = g.single ? "Save" : g.idx < n - 1 ? "Next file" : "Start transfer";
+}
+{
+  const g = () => nameGroup, cur = () => nameShown(g())[g().idx];
+  const keep = () => { const e = cur(); e.text = $("nameBox").value; e.choice = document.querySelector("input[name=nameChoice]:checked").value; };
+  // A name typed for this entry: an error to show, or "".
+  const problem = (e) => {
+    if (e.choice !== "rename") return "";
+    const v = e.text.trim();
+    if (!v) return "Type a name.";
+    if (/[\\/:*?"<>|]/.test(v)) return "A name can't have any of these in it: \\ / : * ? \" < > |";
+    if (!isPlain(v)) return "This name still has characters or symbols the Switch 2 can't read.";
+    const taken = nameShown(g()).some((o) => o !== e && o.choice === "rename" && parentOf(o.orig) === parentOf(e.orig) && o.text.trim().toLowerCase() === v.toLowerCase())
+      || [...new Set(g().list.map((o) => o.batch).filter(Boolean))].some((bt) => [...bt.items, ...bt.folders].some((it) => { const p = join(it.base, it.rel); return isPlain(p.slice(p.lastIndexOf("/") + 1)) && parentOf(p) === parentOf(e.orig) && p.slice(p.lastIndexOf("/") + 1).toLowerCase() === v.toLowerCase(); }));
+    return taken ? "Another file in this upload already has this name." : "";
+  };
+  $("nameAuto").onclick = () => { for (const e of g().list) { e.choice = "rename"; e.text = plainName(e.seg); } nameFinish(true); };
+  $("nameMore").onclick = () => { g().mode = "one"; g().idx = 0; paintName(); };
+  $("nameCancel").onclick = () => nameFinish(false);
+  $("nameBack").onclick = () => { keep(); if (g().idx > 0) g().idx--; else g().mode = "sum"; paintName(); };
+  $("nameNext").onclick = () => {
+    keep(); const e = cur(), err = problem(e);
+    if (err) { $("nameBad").textContent = err; $("nameBad").hidden = false; $("nameRename").checked = true; $("nameBox").focus(); return; }
+    e.text = e.text.trim();
+    if (g().idx < nameShown(g()).length - 1) { g().idx++; paintName(); } else nameFinish(true);
+  };
+  $("nameBox").addEventListener("focus", () => { $("nameRename").checked = true; keep(); });
+  $("nameBox").addEventListener("input", keep);
+  for (const r of document.querySelectorAll("input[name=nameChoice]")) r.addEventListener("change", keep);
+  $("nameBox").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("nameNext").click(); } });
+  // Esc: back a step; it never cancels the queue.
+  $("nameDlg").addEventListener("cancel", (e) => { e.preventDefault(); if (nameGroup && nameGroup.mode === "one") $("nameBack").click(); });
+}
+const newBatch = () => ({ decided: new Map(), items: [], folders: [] });
+// Every name in the batch the Switch 2 can't read, parents before what is in them.
+function nameEntries(batch) {
+  const out = [];
+  const scan = (base, rel, isFolder) => {
+    const parts = rel.split("/").filter(Boolean); let orig = base;
+    parts.forEach((seg, i) => {
+      orig = join(orig, seg);
+      if (isPlain(seg) || batch.decided.has(orig)) return;
+      const e = { seg, orig, folder: isFolder || i < parts.length - 1, batch };
+      batch.decided.set(orig, e); out.push(e);
+    });
+  };
+  for (const f of batch.folders) scan(f.base, f.rel, true);
+  for (const it of batch.items) scan(it.base, it.rel, false);
+  return out;
+}
+// The name base + "/" + rel will have, once answered: { path, note }, or null (skipped).
+function nameFor(batch, base, rel) {
+  let out = base, orig = base; const notes = [];
+  for (const seg of rel.split("/").filter(Boolean)) {
+    orig = join(orig, seg);
+    if (isPlain(seg)) { out = join(out, seg); continue; }
+    const d = batch.decided.get(orig).value;
+    if (d === null) return null;
+    if (d !== seg) notes.push(`${seg} \u2192 ${d}`);
+    out = join(out, d);
+  }
+  return { path: out, note: notes.length ? "renamed " + notes.join(", ") : "" };
+}
+// An upload collects its files and folders first, then startBatch asks about
+// every name before any of them is sent. Cancel transfer queue sends none of
+// them and stops this page's other uploads too (as Cancel transfer does when a
+// file is already on the Switch); downloads go on.
+let curStopRun = null;  // stops the uploads running now (set by pumpUploads)
+const cancelUploadQueue = () => { if (curStopRun && upBusy) curStopRun(); else upClear(); };
+const queueNamed = (batch, file, base, rel) => batch.items.push({ file, base, rel });
+const anyToAsk = (batch) => [...batch.folders, ...batch.items].some((it) => !isPlain(it.rel));
+async function startBatch(batch) {
+  const hold = anyToAsk(batch);
+  if (hold) holdForNames(true);
+  try { await askBatch(batch); } finally { if (hold) holdForNames(false); }
+}
+async function askBatch(batch) {
+  if (!await askNames(nameEntries(batch), false)) return cancelUploadQueue();
+  const folders = [], files = [];
+  for (const f of batch.folders) { const r = nameFor(batch, f.base, f.rel); if (r) folders.push(r.path); }
+  for (const it of batch.items) { const r = nameFor(batch, it.base, it.rel); if (r) files.push({ file: it.file, r }); }
+  for (const f of folders) await api("POST", "/api/mkdir", { path: f }).catch(() => {});  // (empty ones too)
+  for (const { file, r } of files) queueUpload(file, r.path, r.note);
+}// A name typed into New folder or Rename: the name to use, or null.
+async function typedName(n, folder) {
+  if (!n || isPlain(n)) return n;
+  holdForNames(true);
+  const e = { seg: n, orig: n, folder };
+  try { return await askNames([e], true) ? e.value : null; } finally { holdForNames(false); }
+}
 function human(n) {
   if (n < 1024) return n + " B";
   const u = ["KB", "MB", "GB", "TB"]; let i = -1;
@@ -663,7 +877,7 @@ function render() {
     name.onclick = () => { if (e.dir) go(p); else if (act.childElementCount) toggleRow(tr, p); };
     if (!e.up) {
       const ren = document.createElement("button"); ren.textContent = "Rename";
-      ren.onclick = async () => { const to = prompt("New name", e.name); if (!to || to === e.name) return; await guard(() => api("POST", "/api/rename", { from: p, to: join(parentDir(p), to) })); refresh(); };
+      ren.onclick = async () => { const to = await typedName(prompt("New name", e.name), e.dir); if (!to || to === e.name) return; await guard(() => api("POST", "/api/rename", { from: p, to: join(parentDir(p), to) })); refresh(); };
       const del = document.createElement("button"); del.textContent = "Delete";
       del.onclick = async () => { if (!confirm(`Delete ${e.name}${e.dir ? " and everything in it" : ""}?`)) return; await guard(() => api("POST", "/api/delete", { path: p, recursive: e.dir ? "1" : "0" })); refresh(); };
       if (!e.dir) {
@@ -733,10 +947,60 @@ function crumbs() {
   document.title = cwd === "/" ? "SW2Transfer" : `${root.path === "/" ? cwd : root.name + cwd.slice(root.path.length)} \u2013 SW2Transfer`;
 }
 $("source").onchange = () => go($("source").value);
-$("mkdir").onclick = async () => { const n = prompt("Folder name"); if (!n) return; await guard(() => api("POST", "/api/mkdir", { path: join(cwd, n) })); refresh(); };
+$("mkdir").onclick = async () => { const n = await typedName(prompt("Folder name"), true); if (!n) return; await guard(() => api("POST", "/api/mkdir", { path: join(cwd, n) })); refresh(); };
 
 // ---------------------------------------------------------------- transfers
 const xfers = [];
+// How fast something moves, from its running total (as Rate in the Switch's
+// net.cpp): an average that forgets old samples over about 15 seconds.
+class Rate {
+  add(now, v) {
+    if (this.t === undefined || now - this.t > 5 || v < this.v) { this.t = this.start = now; this.v = v; this.sum = this.w = 0; return; }
+    const dt = now - this.t;
+    if (dt < 0.2) return;
+    const a = 1 - Math.exp(-dt / 15);
+    this.sum += ((v - this.v) / dt - this.sum) * a; this.w += (1 - this.w) * a;
+    this.t = now; this.v = v;
+  }
+  eta(left) {  // seconds, or -1: can't say (yet)
+    const bps = this.w ? this.sum / this.w : 0;
+    if (this.t - this.start < 3 || bps < 1024) return -1;
+    const s = Math.max(0, left) / bps;
+    return s < 360000 ? s : -1;
+  }
+}
+function timeLeft(sec) {  // "4 min 10 s left", or "" when there is no estimate
+  if (!(sec >= 0)) return "";
+  const step = sec < 60 ? 5 : sec < 600 ? 10 : 60, s = Math.ceil(sec / step) * step, m = Math.floor(s / 60);
+  if (s <= 5) return "a few seconds left";
+  return (s < 60 ? `${s} s` : s < 600 && s % 60 ? `${m} min ${s % 60} s` : s < 3600 ? `${m} min` : m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`) + " left";
+}
+// The queue: every upload and download of this page since it last had nothing
+// to do. The Switch shows it too: each request carries its totals (?queue=, see
+// QueueInfo in net.h), and beat() sends them when no request has for a while.
+let queue = null;
+const FILE_COST = 256 * 1024;  // a small file takes longer than its bytes say (as in net.cpp)
+class Queue {
+  constructor() { Object.assign(this, { id: newId().slice(0, 23), report: 0, files: 0, left: 0, failed: 0, bytes: 0, done: 0, rate: new Rate(), sent: 0, cut: 0, cancelled: false, over: false }); }
+  static add(files, bytes) { if (!queue) queue = new Queue(); queue.files += files; queue.left += files; queue.bytes += bytes; return queue; }
+  // cut: files a cancel stopped. The last report counts them again, as not sent.
+  param(cut = 0) { this.sent = performance.now(); return `${this.id}.${++this.report}.${this.files + cut}.${this.left + cut}.${this.failed}.${this.bytes}.${this.done}${nameHolds ? ".w" : ""}`; }  // .w: waiting for a name answer
+  moved(k) { this.done += k; }
+  finished() { this.left--; this.check(); }
+  // Files that will not be moved after all; moved: what had already been.
+  drop(files, bytes, moved = 0) { this.files -= files; this.left -= files; this.bytes -= bytes - moved; this.check(); }
+  cancel(files, bytes, moved) { this.cancelled = true; this.cut += files; this.drop(files, bytes, moved); }
+  fail(bytes, moved, cancelled) { if (cancelled) this.cancel(1, bytes, moved); else { this.failed++; this.left--; this.bytes -= bytes - moved; this.check(); } }
+  check() { if (this.left <= 0) setTimeout(() => { if (this.left <= 0) this.end(); }, 700); }  // (more may be on its way, from a folder being read)
+  end() {
+    if (this.over) return; this.over = true;
+    if (queue === this) queue = null;
+    if (this.report) this.send(this.cancelled ? "cancelled" : this.failed ? "failed" : "finished");
+  }
+  send(end) { fetch("/api/queue?" + new URLSearchParams({ queue: this.param(end ? this.cut : 0), ...(end && { end }) }), { method: "POST" }).catch(() => {}); }
+  beat() { if (performance.now() - this.sent > 4000) this.send(); }
+  eta() { if (nameHolds) return -1; return this.rate.eta(this.bytes - this.done + FILE_COST * this.left); }
+}
 function addXfer(name, size, up) {  // up: true upload, false download, "copy", "sum" (checksum)
   const el = document.createElement("div"); el.className = "xfer";
   el.innerHTML = `<div class="xhead"><span class="n"><span class="k"></span><span class="p"></span></span><span class="s"></span></div><div class="prog"><div></div></div>`;
@@ -757,24 +1021,40 @@ function addXfer(name, size, up) {  // up: true upload, false download, "copy", 
 let unlisted = 0;  // finished files no longer shown
 function paint() {
   let speed = 0;
+  const now = performance.now() / 1000;
   for (const x of xfers) {
     const el = x.el, s = el.querySelector(".s");
     const sec = Math.max((x.t1 || performance.now()) - x.t0, 1) / 1000;
     const mbs = x.done / sec / 1048576;
     el.querySelector(".prog > div").style.width = (x.size ? 100 * x.done / x.size : 100) + "%";
     if (x.state === "queued") { s.textContent = "waiting"; continue; }
-    if (x.state === "run" && x.note) { speed += mbs; s.textContent = `${x.note()} · ${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s`; }
-    else if (x.state === "run") { if (x.up !== "copy" && x.up !== "sum") speed += mbs; s.textContent = `${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s`; }
+    let eta = "";
+    if (x.state === "run" && x.size) {
+      x.rate ||= new Rate(); x.rate.add(now, x.done);
+      const last = queue && queue.left === 1 && typeof x.up === "boolean";  // the queue's last file: the same time for both
+      eta = timeLeft(last ? queue.eta() : x.rate.eta(x.size - x.done)); if (eta) eta = " · " + eta;
+    }
+    if (x.state === "run" && x.note) { speed += mbs; s.textContent = `${x.note()} · ${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s${eta}`; }
+    else if (x.state === "run") { if (x.up !== "copy" && x.up !== "sum") speed += mbs; s.textContent = `${human(x.done)} / ${human(x.size)} · ${mbs.toFixed(1)} MB/s${eta}`; }
     else if (x.state === "browser") { el.classList.add("done"); s.textContent = `${human(x.size)} passed to your browser's downloads`; }
     else if (x.state === "skipped") { el.classList.add("done"); s.textContent = "Skipped: already on the Switch"; }
     else if (x.state === "done" && x.up === "sum") { el.classList.add("done", "sumdone"); s.textContent = "Click to show the checksum"; }
-    else if (x.state === "done") { el.classList.add("done"); s.textContent = `${human(x.size)} in ${sec.toFixed(1)} s · ${mbs.toFixed(1)} MB/s`; }
+    else if (x.state === "done") { el.classList.add("done"); s.textContent = `${human(x.size)} in ${sec.toFixed(1)} s · ${mbs.toFixed(1)} MB/s` + (x.nameNote ? ` · ${x.nameNote}` : ""); }
     else { el.classList.add("failed"); s.textContent = x.error || "Failed"; }
   }
   const left = upQueue.length, n = (k) => `${k.toLocaleString()} ${k === 1 ? "file" : "files"}`;
-  $("queueNote").hidden = !left && !unlisted;
-  $("queueNote").textContent = [left ? `${n(left)} waiting to upload (${human(upWaitingBytes)})` : "", unlisted ? `${n(unlisted)} finished earlier` : ""].filter(Boolean).join(" · ");
-  $("total").textContent = speed ? speed.toFixed(1) + " MB/s" : "";
+  // The whole queue: a single file's row already says it all.
+  let whole = "", eta = "";
+  if (queue && queue.left > 0) {
+    if (!nameHolds) queue.rate.add(now, queue.done + FILE_COST * (queue.files - queue.left));
+    queue.beat();
+    if (queue.files > 1) { whole = `${n(queue.left)} left · ${human(queue.done)} / ${human(queue.bytes)}`; eta = timeLeft(queue.eta()); }
+  }
+  if (nameHolds && left) whole = `${n(left)} waiting until you answer the question about a file name`;
+  else if (nameHolds && queue && queue.left > 0) whole += (whole ? " · " : "") + "new uploads wait until you answer the question about a file name";
+  $("queueNote").hidden = !left && !unlisted && !whole;
+  $("queueNote").textContent = [whole || !left ? whole : `${n(left)} waiting to upload (${human(upWaitingBytes)})`, unlisted ? `${n(unlisted)} finished earlier` : ""].filter(Boolean).join(" · ");
+  $("total").textContent = [speed ? speed.toFixed(1) + " MB/s" : "", eta].filter(Boolean).join(" · ");
 }
 setInterval(paint, 250);
 $("clear").onclick = () => { unlisted = 0; for (let i = xfers.length - 1; i >= 0; i--) if (xfers[i].state !== "run") { xfers[i].el.remove(); xfers.splice(i, 1); } if (!xfers.length) $("xfers").innerHTML = ""; };
@@ -864,16 +1144,17 @@ function askDuplicate(remote) {  // resolves "overwrite", "skip" or "cancel"
 }
 
 const upQueue = []; let upBusy = false, upWaitingBytes = 0;  // files waiting here; each gets its row in the list when it starts
-const upNext = () => { const it = upQueue.shift(); upWaitingBytes -= it.file.size; it.x = addXfer(it.remote, it.file.size, true); return it; };
+const upNext = () => { const it = upQueue.shift(); upWaitingBytes -= it.file.size; it.x = addXfer(it.remote, it.file.size, true); it.x.nameNote = it.note; return it; };
 function upClear() {  // files that had not started: one row says how many
   const n = upQueue.length; if (!n) return;
+  for (const it of upQueue) it.q.cancel(1, it.file.size);
   const x = addXfer(n === 1 ? upQueue[0].remote : `${n.toLocaleString()} files that were waiting`, upWaitingBytes, true);
   upQueue.length = 0; upWaitingBytes = 0;
   x.state = "cancelled"; x.error = "Cancelled"; x.t1 = performance.now();
 }
 let upWaiters = [];  // idle upload connections; woken when there may be work
 const wakeUploads = () => { const w = upWaiters; upWaiters = []; w.forEach((f) => f()); };
-function queueUpload(file, remote) { upQueue.push({ file, remote }); upWaitingBytes += file.size; wakeUploads(); pumpUploads(); }
+function queueUpload(file, remote, note) { upQueue.push({ file, remote, note, q: Queue.add(1, file.size) }); upWaitingBytes += file.size; wakeUploads(); pumpUploads(); }
 async function pumpUploads() {
   if (upBusy) return; upBusy = true;
   while (upQueue.length) {
@@ -887,13 +1168,14 @@ async function pumpUploads() {
       upClear();
       runCtl.abort(); wakeAll();
     };
+    curStopRun = stopRun;
     const wakeAll = wakeUploads;
     const drop = (f) => { const i = active.indexOf(f); if (i >= 0) active.splice(i, 1); wakeAll(); };
     const worker = async () => {
       for (;;) {
         if (signal.aborted) return;
         let task = null;
-        if (upQueue.length && active.length < Math.min(FILES_AT_ONCE, n)) {
+        if (upQueue.length && !nameHolds && active.length < Math.min(FILES_AT_ONCE, n)) {
           const it = upNext();
           const f = { ...it, id: newId(), next: 0, left: it.file.size, ready: false, dead: false };
           active.push(f); task = { f, start: true };
@@ -907,15 +1189,15 @@ async function pumpUploads() {
           await new Promise((r) => { upWaiters.push(r); setTimeout(r, 500); });
           continue;
         }
-        const { f } = task, { file, remote, x } = f;
+        const { f } = task, { file, remote, x, q } = f;
         try {
           if (task.start) {
             if (await withRetry(() => existsOnSwitch(remote, signal))) {
               const choice = await askDuplicate(remote);
               if (choice === "cancel") stopRun();
               if (choice !== "overwrite") {
-                if (choice === "skip") { x.state = "skipped"; x.t0 = x.t1 = performance.now(); }
-                else { x.state = "cancelled"; x.error = "Cancelled"; x.t1 = performance.now(); }
+                if (choice === "skip") { x.state = "skipped"; x.t0 = x.t1 = performance.now(); q.drop(1, file.size); }
+                else { q.fail(file.size, 0, true); x.state = "cancelled"; x.error = "Cancelled"; x.t1 = performance.now(); }
                 f.dead = true; drop(f); refreshSoon(); continue;
               }
             }
@@ -924,26 +1206,27 @@ async function pumpUploads() {
             x.t0 = performance.now();
             if (file.size <= chunk) {
               // No offset: the Switch creates (or replaces) the file in this one request.
-              await withRetry(async () => check(await fetch(`/ul${enc(remote)}?total=${file.size}&x=${f.id}`, { method: "PUT", body: file, signal })));
-              x.done = file.size; x.state = "done"; x.t1 = performance.now(); drop(f); refreshSoon();
+              await withRetry(async () => check(await fetch(`/ul${enc(remote)}?total=${file.size}&x=${f.id}&queue=${q.param()}`, { method: "PUT", body: file, signal })));
+              x.done = file.size; x.state = "done"; x.t1 = performance.now(); q.moved(file.size); q.finished(); drop(f); refreshSoon();
             } else {
               await withRetry(async () => check(await fetch("/api/create?" + new URLSearchParams({ path: remote, size: file.size, x: f.id }), { method: "POST", signal })));
               f.ready = true; wakeAll();
             }
           } else {
             const part = file.slice(task.off, Math.min(task.off + chunk, file.size));
-            await withRetry(async () => { if (signal.aborted) throw new Cancelled(); check(await fetch(`/ul${enc(remote)}?offset=${task.off}&total=${file.size}&x=${f.id}`, { method: "PUT", body: part, signal })); });
+            await withRetry(async () => { if (signal.aborted) throw new Cancelled(); check(await fetch(`/ul${enc(remote)}?offset=${task.off}&total=${file.size}&x=${f.id}&queue=${q.param()}`, { method: "PUT", body: part, signal })); });
             x.done += part.size; f.left -= part.size;
-            if (f.left <= 0 && !f.dead) { x.state = "done"; x.t1 = performance.now(); drop(f); refreshSoon(); }
+            q.moved(part.size); if (f.dead) q.bytes += part.size;  // (given up: only what has moved counts)
+            if (f.left <= 0 && !f.dead) { x.state = "done"; x.t1 = performance.now(); q.finished(); drop(f); refreshSoon(); }
           }
         } catch (e) {
-          if (!f.dead) { f.dead = true; failXfer(x, e); drop(f); refreshSoon(); }
+          if (!f.dead) { f.dead = true; failXfer(x, e); q.fail(file.size, x.done, isCancel(e)); drop(f); refreshSoon(); }
           if (isCancel(e)) return;
         }
       }
     };
     await Promise.all(Array.from({ length: Math.max(1, n) }, worker));
-    for (const f of active) if (!f.dead) { f.dead = true; failXfer(f.x, new Cancelled()); }  // stopped by a cancel
+    for (const f of active) if (!f.dead) { f.dead = true; failXfer(f.x, new Cancelled()); f.q.fail(f.file.size, f.x.done, true); }  // stopped by a cancel
     refresh();
     if (stopped) {  // Cancel transfer: remove what this queue had started but not finished
       await new Promise((r) => setTimeout(r, 800));  // let the Switch notice the closed connections
@@ -958,12 +1241,12 @@ async function pumpUploads() {
 
 // Fetches one file from the Switch into a Blob: chunks over n connections
 // (one request for files up to a chunk). onBytes(k) reports progress.
-async function fetchBlob(path, size, n, chunk, signal, onBytes) {
+async function fetchBlob(path, size, n, chunk, signal, onBytes, q) {  // q: the Queue it is part of
   const id = newId(), parts = new Array(Math.ceil(size / chunk));
   await parallel(parts.length, n, async (i) => {
     if (signal.aborted) throw new Cancelled();
     const a = i * chunk, b = Math.min(a + chunk, size) - 1;
-    const r = check(await fetch(`/dl${enc(path)}?x=${id}`, { headers: size > chunk ? { Range: `bytes=${a}-${b}` } : {}, signal }));
+    const r = check(await fetch(`/dl${enc(path)}?x=${id}${q ? "&queue=" + q.param() : ""}`, { headers: size > chunk ? { Range: `bytes=${a}-${b}` } : {}, signal }));
     const blob = await r.blob();
     if (blob.size !== b - a + 1) throw new Error("short chunk");
     parts[i] = blob; onBytes(blob.size);
@@ -1018,18 +1301,20 @@ async function confirmInUse(items, verb) {  // verb: "download" or "copy"
     d.showModal();
   });
 }
+// A download the browser does by itself is a queue of its own: this page can't follow it, the Switch does.
+const browserQueue = (size, files = 1) => `${newId().slice(0, 23)}.1.${files}.${files}.0.${size}.0`;
 async function download(path, size) {
   const name = path.split("/").pop();
   if (!(await confirmInUse([{ path, name }], "download"))) return;
-  if (size > BROWSER_MAX) { location.href = `/dl${enc(path)}?dl=1`; return; }
-  const x = addXfer(path, size, false);
+  if (size > BROWSER_MAX) { location.href = `/dl${enc(path)}?dl=1&queue=${browserQueue(size)}`; return; }
+  const x = addXfer(path, size, false), q = Queue.add(1, size);
   try {
     let { n, chunk } = settings();
     if (path.startsWith("/:")) n = 1;  // firmware, NAND, game card: one request at a time is safest for the console
-    const blob = await fetchBlob(path, size, n, chunk, abortCtl.signal, (k) => { x.done += k; });
-    x.state = "done"; x.t1 = performance.now();
+    const blob = await fetchBlob(path, size, n, chunk, abortCtl.signal, (k) => { x.done += k; q.moved(k); }, q);
+    x.state = "done"; x.t1 = performance.now(); q.finished();
     saveBlob(new Blob([blob], { type: "application/octet-stream" }), name);
-  } catch (e) { failXfer(x, e); }
+  } catch (e) { failXfer(x, e); q.fail(size, x.done, isCancel(e)); }
 }
 
 // ---------------------------------------------------------------- viewer
@@ -1279,7 +1564,7 @@ async function downloadZip(items) {
 async function switchZip(dir, names, name, x) {
   const z = await api("GET", "/api/zip", { dir, names });
   x = x || addXfer(name, z.size, false);
-  const a = document.createElement("a"); a.href = `/zip/${z.token}/${encodeURIComponent(name)}`; a.download = name;
+  const a = document.createElement("a"); a.href = `/zip/${z.token}/${encodeURIComponent(name)}?queue=${browserQueue(z.size, z.files || 1)}`; a.download = name;
   document.body.append(a); a.click(); a.remove();
   x.size = x.done = z.size; x.state = "browser"; x.t1 = performance.now();
 }
@@ -1306,6 +1591,8 @@ async function browserZips(found, base, x, signal) {
   }
   const { n, chunk } = settings(), id = newId();
   let done = 0, bad = 0;
+  const mine = found.files.length - alone.length, q = mine ? Queue.add(mine, found.bytes - alone.reduce((s, f) => s + f.size, 0)) : null;
+  let qLeft = mine;  // files not over yet
   x.note = () => `${done.toLocaleString()} of ${found.files.length.toLocaleString()} files`;
   for (let g = 0; g < groups.length; g++) {
     const files = groups[g];
@@ -1318,7 +1605,7 @@ async function browserZips(found, base, x, signal) {
         const i = off / chunk, a = off;
         off += chunk;
         if (off >= f.size) { at++; off = 0; }
-        if (!f.size) { done++; continue; }
+        if (!f.size) { done++; qLeft--; q.finished(); continue; }
         if (f.bad) continue;
         return { f, i, a, b: Math.min(a + chunk, f.size) };
       }
@@ -1330,28 +1617,30 @@ async function browserZips(found, base, x, signal) {
         try {
           const buf = await withRetry(async () => {
             if (signal.aborted) throw new Cancelled();
-            const r = check(await fetch(`/dl${enc(f.path)}?x=${id}`, { headers: f.size > chunk ? { Range: `bytes=${a}-${b - 1}` } : {}, signal }));
+            const r = check(await fetch(`/dl${enc(f.path)}?x=${id}&queue=${q.param()}`, { headers: f.size > chunk ? { Range: `bytes=${a}-${b - 1}` } : {}, signal }));
             const got = await r.arrayBuffer();
             if (got.byteLength !== b - a) throw new Error("the file changed");
             return got;
           });
           f.crcs[i] = crc32(new Uint8Array(buf)); f.parts[i] = new Blob([buf]);
-          x.done += b - a;
-          if (--f.left === 0) done++;
+          x.done += b - a; f.got = (f.got || 0) + b - a;
+          q.moved(b - a); if (f.bad) q.bytes += b - a;  // (given up: only what has moved counts)
+          if (--f.left === 0) { done++; qLeft--; q.finished(); }
         } catch (e) {
           if (isCancel(e) || signal.aborted) throw new Cancelled();
-          if (!f.bad) { f.bad = true; bad++; }
+          if (!f.bad) { f.bad = true; bad++; qLeft--; q.fail(f.size, f.got || 0); }
         }
       }
     };
-    await Promise.all(Array.from({ length: n }, worker));
+    try { await Promise.all(Array.from({ length: n }, worker)); }
+    catch (e) { q.cancel(qLeft, 0); throw e; }
     const zip = zipBlob(g ? [] : found.dirs, files.filter((f) => !f.bad), chunk);
     saveBlob(zip, groups.length > 1 ? `${base} (part ${g + 1} of ${groups.length}).zip` : base + ".zip");
     for (const f of files) f.parts = f.crcs = null;
   }
   for (const f of alone) {
     await new Promise((r) => setTimeout(r, 1000));  // (browsers can drop a download started right behind another)
-    const a = document.createElement("a"); a.href = `/dl${enc(f.path)}?dl=1`; a.download = f.path.split("/").pop();
+    const a = document.createElement("a"); a.href = `/dl${enc(f.path)}?dl=1&queue=${browserQueue(f.size)}`; a.download = f.path.split("/").pop();
     document.body.append(a); a.click(); a.remove();
     x.done += f.size; done++;
   }
@@ -1426,8 +1715,8 @@ $("cancelAll").onclick = cancelEverything;
 // ---------------------------------------------------------------- picking files
 $("upFiles").onclick = () => $("fileIn").click();
 $("upFolder").onclick = () => $("dirIn").click();
-$("fileIn").onchange = (e) => { for (const f of e.target.files) queueUpload(f, join(cwd, f.name)); e.target.value = ""; };
-$("dirIn").onchange = (e) => { for (const f of e.target.files) if (!skip(f.name)) queueUpload(f, join(cwd, f.webkitRelativePath || f.name)); e.target.value = ""; };
+$("fileIn").onchange = (e) => { const b = newBatch(); for (const f of e.target.files) queueNamed(b, f, cwd, f.name); e.target.value = ""; startBatch(b); };
+$("dirIn").onchange = (e) => { const b = newBatch(); for (const f of e.target.files) if (!skip(f.name)) queueNamed(b, f, cwd, f.webkitRelativePath || f.name); e.target.value = ""; startBatch(b); };
 const skip = (n) => n === ".DS_Store" || n.startsWith("._");
 const drop = $("drop");
 // Anywhere on the page: the whole window takes the drop (it uploads into the current folder).
@@ -1442,15 +1731,16 @@ for (const t of [window]) {
     if (cwdRO) { alert("This folder is read-only."); return; }
     const base = cwd;
     const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
-    if (!entries.length) { for (const f of e.dataTransfer.files) queueUpload(f, join(base, f.name)); return; }
-    const walk = async (entry, dir) => {
+    const b = newBatch();
+    if (!entries.length) { for (const f of e.dataTransfer.files) queueNamed(b, f, base, f.name); startBatch(b); return; }
+    const walk = async (entry, dir) => {  // dir: relative to base
       if (entry.isFile) {
         if (skip(entry.name)) return;
         const f = await new Promise((res, rej) => entry.file(res, rej));
-        queueUpload(f, join(dir, entry.name));
+        queueNamed(b, f, base, dir ? dir + "/" + entry.name : entry.name);
       } else if (entry.isDirectory) {
-        const sub = join(dir, entry.name);
-        await api("POST", "/api/mkdir", { path: sub }).catch(() => {});
+        const sub = dir ? dir + "/" + entry.name : entry.name;
+        b.folders.push({ base, rel: sub });
         const reader = entry.createReader();
         for (;;) {
           const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
@@ -1459,7 +1749,8 @@ for (const t of [window]) {
         }
       }
     };
-    for (const en of entries) await walk(en, base);
+    for (const en of entries) await walk(en, "");
+    startBatch(b);
   });
 }
 // ---------------------------------------------------------------- selection
@@ -1537,7 +1828,7 @@ async function pickShow() {
 }
 $("pickCancel").onclick = () => $("pickDlg").close();
 $("pickNew").onclick = async () => {
-  const n = prompt("New folder name"); if (!n) return;
+  const n = await typedName(prompt("New folder name"), true); if (!n) return;
   await guard(() => api("POST", "/api/mkdir", { path: join(pick.dir, n) }));
   pick.dir = join(pick.dir, n); pickShow();
 };

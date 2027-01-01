@@ -33,7 +33,17 @@ const char* g_buildLabel = APP_VERSION " (build " BUILD_ID ")";
 Conn* makeHttpConn(int fd);
 Conn* makeFtpConn(int fd);
 
-static const char* DATA_DIR = "sdmc:/switch/sw2transfer";
+#ifdef SW2_ZSTD_TEST
+// The zstd test app (make ZSTD_TEST=1) sits beside the released app: its own
+// folder and ports, and it never looks for, pauses, updates or installs the
+// background plugin, or updates itself. It shares only the password.
+#define APP_DIR "sdmc:/switch/sw2transfer-zstd"
+#define APP_NOTE " zstd test"
+#else
+#define APP_DIR "sdmc:/switch/sw2transfer"
+#define APP_NOTE ""
+#endif
+static const char* DATA_DIR = APP_DIR;
 
 // Socket buffers. The service keeps one memory pool for all our sockets, sized
 // sb_efficiency x (send max + receive max); every open socket takes part of it
@@ -76,6 +86,10 @@ static std::string human(double n) {
   else if (n < 1073741824.0) snprintf(b, sizeof b, "%.1f MB", n / 1048576);
   else snprintf(b, sizeof b, "%.2f GB", n / 1073741824.0);
   return b;
+}
+static std::string timeLeft(double eta) {  // "4 min 10 s left", or "" when there is no estimate
+  char b[48]; etaText(eta, b, sizeof b);
+  return b[0] ? std::string(b) + " left" : "";
 }
 
 // ---------------------------------------------------------------- background plugin
@@ -167,6 +181,7 @@ struct PluginView {
   int conns = 0;
   std::map<uint64_t, TransferRef> rows;
   std::vector<TransferRef> active;
+  QueueInfo queue;     // stays empty with a plugin from before it
   std::vector<std::string> logs;
 };
 
@@ -192,6 +207,7 @@ static void pollPlugin(PluginView& v) {
   v.ok = true; v.refused = 0; v.polledAt = now;
   std::map<uint64_t, TransferRef> rows;
   std::vector<TransferRef> active;
+  QueueInfo queue;
   std::vector<std::string> logs;
   for (size_t p = 0; p < body.size();) {
     size_t e = body.find('\n', p);
@@ -225,12 +241,24 @@ static void pollPlugin(PluginView& v) {
       if (prev != v.rows.end() && dt > 0) {
         double inst = (x->bytes - prev->second->bytes) / dt;
         x->uiSpeed = prev->second->uiSpeed == 0 ? inst : prev->second->uiSpeed * 0.5 + inst * 0.5;
+        x->uiRate = prev->second->uiRate;
       }
+      x->uiRate.add(now, (double)x->bytes, 8);
       x->uiLastBytes = x->bytes;
       rows[x->id] = x;
       active.push_back(x);
+    } else if (line[0] == 'Q') {
+      auto f = splitTabs(line, 15);
+      if (f.size() < 15) continue;
+      queue.id = strtoull(f[1].c_str(), nullptr, 10); queue.state = (QueueInfo::State)atoi(f[2].c_str());
+      queue.receiving = f[3] == "1"; queue.sending = f[4] == "1"; queue.speed = atof(f[5].c_str());
+      queue.done = atoll(f[6].c_str()); queue.total = atoll(f[7].c_str());
+      queue.files = atoi(f[8].c_str()); queue.filesLeft = atoi(f[9].c_str());
+      queue.filesDone = atoi(f[10].c_str()); queue.filesFailed = atoi(f[11].c_str());
+      queue.eta = atof(f[12].c_str()); queue.seconds = atof(f[13].c_str()); queue.endedAgo = atof(f[14].c_str());
     } else if (line[0] == 'L') logs.push_back(line.substr(2));
   }
+  v.queue = queue;
   v.rows.swap(rows); v.active.swap(active); v.logs.swap(logs);
 }
 
@@ -852,8 +880,8 @@ int main(int argc, char** argv) {
   // This app's own file (for an update to replace on exit).
   const std::string appPath = argc > 0 && argv[0] && strncmp(argv[0], "sdmc:/", 6) == 0 ? argv[0] : "sdmc:/switch/sw2transfer/sw2transfer.nro";
   mkdir(DATA_DIR, 0777);
-  rotateLog("sdmc:/switch/sw2transfer/log.txt", "sdmc:/switch/sw2transfer/log-previous.txt");  // (the last run's, kept)
-  setLogFile("sdmc:/switch/sw2transfer/log.txt");
+  rotateLog(APP_DIR "/log.txt", APP_DIR "/log-previous.txt");  // (the last run's, kept)
+  setLogFile(APP_DIR "/log.txt");
   logf("SW2Transfer %s", g_buildLabel);
   // Each start-up step is logged before it runs, so a start that goes back to
   // the homebrew menu shows in log-previous.txt where it stopped.
@@ -873,6 +901,9 @@ int main(int argc, char** argv) {
   logf("password: %s", auth::enabled() ? "on" : "off");
 
   ServerConfig cfg;
+#ifdef SW2_ZSTD_TEST
+  cfg.httpPort = 6977; cfg.ftpPort = 6710;
+#endif
   std::string err;
   bool serving = false;
   auto startServer = [&]() {
@@ -885,6 +916,7 @@ int main(int argc, char** argv) {
   // Is the background plugin already serving? Then show it instead.
   PluginView view;
   std::atomic<bool> pluginMode{false};
+#ifndef SW2_ZSTD_TEST
   if (!sockMode.empty()) {
     logf("start: asking for the background plugin");
     std::string b;
@@ -903,6 +935,7 @@ int main(int argc, char** argv) {
     if (!pluginMode) logf("start: %s", code == -1 ? "no background plugin" : code == -2 ? "port 6967 open but not answering (a stuck plugin?)"
                                                     : ("port 6967 answered " + std::to_string(code) + ", not as the plugin").c_str());
   }
+#endif
   bool pluginPaused = false;  // the plugin waits while this app serves
   int pauseAnswer = -1;       // 0: the plugin was busy, ask again
   auto takeOver = [&]() {     // serve here while the app is open
@@ -921,7 +954,11 @@ int main(int argc, char** argv) {
   else if (!serving) startServer();
   double lastPauseAsk = nowSec();
   double guardSeen = nowSec(); bool guardRechecked = false;  // (see the main loop)
+#ifdef SW2_ZSTD_TEST
+  const std::string bundledPlugin, bundledCore;
+#else
   const std::string bundledPlugin = readWhole(PLUGIN_BUNDLED), bundledCore = readWhole(CORE_BUNDLED);
+#endif
   if (dropOtherWrapper(bundledPlugin)) logf("removed another version of the plugin from /kaihen/plugins");
   PluginPanel panel;
   auto refreshPanel = [&]() {
@@ -937,8 +974,10 @@ int main(int argc, char** argv) {
     panel.heldBack = !pluginMode && !pluginPaused && !panel.starting && fileExists(PLUGIN_GUARD_FILE);
     panel.canStart = kaihenStartsPlugins() && !panel.heldBack;
   };
+#ifndef SW2_ZSTD_TEST
   refreshPanel();
   updater::checkAsync(3);  // on the poller thread, once the screen is up: never holds up the app
+#endif
 
   // The console stays awake (and the screen bright) during transfers only.
   bool keepsAwake = false;
@@ -1142,6 +1181,9 @@ int main(int argc, char** argv) {
       down = confirmedAdd ? HidNpadButton_A : 0;
     }
     if (quitNow) break;
+#ifdef SW2_ZSTD_TEST
+    if (!showHelp && !confirmKind) down &= ~(u64)HidNpadButton_A;  // no Updates screen in the test app
+#endif
     if ((down & HidNpadButton_A) && !showHelp && !showPanel) { showPanel = true; panelFocus = 0; refreshPanel(); down = 0; }
     if (showPanel) {  // the panel has the buttons
       if (down & HidNpadButton_B) showPanel = false;
@@ -1253,6 +1295,7 @@ int main(int argc, char** argv) {
     double t = nowSec();
     // What to show: the plugin's numbers, or this app's own server.
     std::vector<TransferRef> active;
+    QueueInfo queue;
     int64_t totUp, totDown;
     int conns;
     std::vector<std::string> logs;
@@ -1263,12 +1306,12 @@ int main(int argc, char** argv) {
     bool viaPlugin = pluginMode;
     if (viaPlugin) {
       std::lock_guard<std::mutex> lk(view.mu);
-      active = view.active; totUp = view.up; totDown = view.down; conns = view.conns; logs = view.logs;
+      active = view.active; queue = view.queue; totUp = view.up; totDown = view.down; conns = view.conns; logs = view.logs;
       plVersion = view.version; plSockets = view.sockets; plUptime = view.uptime + (view.polledAt > 0 ? t - view.polledAt : 0);
       plAnswering = view.polledAt > 0 && t - view.polledAt < 4;
       ftpPort = view.ftpPort;
     } else {
-      active = transfersActive(8.0); totUp = g_bytesUp; totDown = g_bytesDown; conns = g_connections; logs = recentLog(12);
+      active = transfersActive(8.0); queue = queueInfo(); totUp = g_bytesUp; totDown = g_bytesDown; conns = g_connections; logs = recentLog(12);
     }
     // (The list keeps a finished transfer for 8 seconds, which covers the
     // gaps between files.)
@@ -1327,6 +1370,7 @@ int main(int argc, char** argv) {
         double inst = (b - x->uiLastBytes) / (t - lastSample);
         x->uiLastBytes = b;
         x->uiSpeed = x->uiSpeed == 0 ? inst : x->uiSpeed * 0.5 + inst * 0.5;
+        x->uiRate.add(t, (double)b, 8);
       }
       int64_t u = totUp, d = totDown; double dt = t - lastSample;
       speedUp = (u - lastUp) / dt; speedDown = (d - lastDown) / dt;
@@ -1354,7 +1398,7 @@ int main(int argc, char** argv) {
     gfx::text("SW2", tx, 22, 30, TEXT, gfx::BOLD);
     float tw = gfx::textWidth("SW2", 30, gfx::BOLD);
     gfx::text("Transfer", tx + tw, 22, 30, ACCENT, gfx::BOLD);
-    gfx::text(std::string("v") + APP_VERSION, tx + tw + gfx::textWidth("Transfer", 30, gfx::BOLD) + 12, 34, 16, MUTED);
+    gfx::text(std::string("v") + APP_VERSION + APP_NOTE, tx + tw + gfx::textWidth("Transfer", 30, gfx::BOLD) + 12, 34, 16, MUTED);
     // Only problems are shown here; the addresses below carry the current IP
     // (re-read every 3 s, so they follow a change of network).
     std::string status = ip.empty() ? "No network connection" : !viaPlugin && !serving ? "Transfers unavailable: " + err : "";
@@ -1393,7 +1437,7 @@ int main(int argc, char** argv) {
       struct Row { const char* label; std::string value; bool ok; } rows[2] = {
         {"Transfer by web browser:", "http://" + host + ":" + std::to_string(cfg.httpPort), true},
         {"Transfer by FTP:", ftpPort ? "ftp://" + host + ":" + std::to_string(ftpPort)
-                                     : std::string(viaPlugin ? "Update the plugin to use FTP" : "Off: port 6700 is in use"), ftpPort != 0}};
+                                     : std::string(viaPlugin ? "Update the plugin to use FTP" : "Off: port " + std::to_string(cfg.ftpPort) + " is in use"), ftpPort != 0}};
       float lw = gfx::textWidth(rows[0].label, 18, gfx::BOLD) + 16;  // values line up after the longer label
       for (int i = 0; i < 2; i++) {
         float cy = y + (i == 0 ? 36 : 76), vx = M + 28 + lw;
@@ -1476,6 +1520,14 @@ int main(int argc, char** argv) {
       float th = btnBottom - y, inner = colW - 48;
       gfx::rect(M, y, colW, th, PANEL, 14, 1, LINE);
       gfx::text("Transfers", M + 24, y + 14, 18, TEXT, gfx::BOLD);
+      if (queue.state == QueueInfo::RUNNING && queue.files > 1) {  // the whole queue (a single file's row says it all)
+        std::string s = std::to_string(queue.filesLeft) + (queue.filesLeft == 1 ? " file left" : " files left") + "  \xC2\xB7  " +
+                        human((double)queue.done) + " / " + human((double)queue.total);
+        const std::string left = timeLeft(queue.eta);
+        const float lw = left.empty() ? 0 : gfx::textWidth(left, 16, gfx::BOLD), sw = gfx::textWidth(s, 15), gap = left.empty() ? 0 : 16;
+        gfx::text(s, M + 24 + inner - lw - gap - sw, y + 17, 15, MUTED);
+        if (!left.empty()) gfx::text(left, M + 24 + inner - lw, y + 16, 16, TEXT, gfx::BOLD);
+      }
       float ry = y + 50;
       if (active.empty()) gfx::text("Waiting for transfers", M + 24, ry, 17, MUTED);
       for (auto& x : active) {
@@ -1483,7 +1535,8 @@ int main(int argc, char** argv) {
         double dt = t - x->started;
         int64_t b = x->bytes, tot = x->total;
         bool cancelled = x->cancelled;
-        bool live = x->conns > 0 && !cancelled;
+        // Between two pieces of a file no request is open for a moment: that is still the transfer going on, not its end.
+        bool live = !cancelled && (x->conns > 0 || (tot > 0 && b < tot && t - x->lastActive < 1.5));
         double sp = live ? x->uiSpeed : (dt > 0 ? b / std::max(0.001, x->lastActive - x->started) : 0);
         auto col = cancelled ? ACCENT : x->upload ? UP : DOWN;
         // line 1: what and the file's name; its speed (or state) on the right
@@ -1503,6 +1556,11 @@ int main(int argc, char** argv) {
         snprintf(line, sizeof line, "%s%d conn  \xC2\xB7  %s%s%s", via, live ? (int)x->conns : (int)x->peakConns, human((double)b).c_str(),
                  tot > 0 ? " / " : live ? " so far" : "", tot > 0 ? human((double)tot).c_str() : "");
         gfx::text(line, M + 24, ry + 24, 14, MUTED);
+        if (live && tot > 0) {
+          const std::string left = timeLeft(!x->copy && queue.state == QueueInfo::RUNNING && queue.filesLeft == 1 ? queue.eta  // (the queue's last file: the same time for both)
+                                                                                                    : x->uiRate.eta((double)(tot - b)));
+          gfx::text(left, M + 24 + inner - gfx::textWidth(left, 14), ry + 24, 14, MUTED);
+        }
         gfx::rect(M + 24, ry + 46, inner, 5, BARBG, 2.5f);
         if (tot <= 0 && live) {
           // size not known (most FTP uploads): a segment sliding back and forth
@@ -1541,20 +1599,24 @@ int main(int argc, char** argv) {
     {  // buttons under the log: press them, or tap them
       // (the keys are what the main loop acts on; only Exit's, + and B, are shown and work on their own)
       struct B { const char* key; const char* label; u64 code; } bs[] = {
-        {"", "Cancel transfers", HidNpadButton_X}, {"", "Password", HidNpadButton_Minus}, {"", "Updates", HidNpadButton_A},
+        {"", "Cancel transfers", HidNpadButton_X}, {"", "Password", HidNpadButton_Minus},
+#ifndef SW2_ZSTD_TEST
+        {"", "Updates", HidNpadButton_A},
+#endif
         {"", "Help", HidNpadButton_Y}, {"+/B", "Exit", HidNpadButton_Plus}};
+      const int NB = sizeof bs / sizeof bs[0];
       g_focusCode = showHelp || showPanel || confirmKind ? 0 : mainFocus;
       // the largest text (22 down to 16) at which the row fits the right column
       float size = 22, total = 0;
       for (; size > 16; size -= 1) {
-        total = 4 * GAP;
+        total = (NB - 1) * GAP;
         for (auto& b : bs) total += buttonWidth(b.key, b.label, size);
         if (total <= colW) break;
       }
       // spanning the log panel exactly: the spare width shared out evenly
-      float extra = std::max(0.0f, colW - total) / 5, bx = rightX;
-      for (int i = 0; i < 5; i++) {
-        float bw = i == 4 ? W - M - bx : buttonWidth(bs[i].key, bs[i].label, size) + extra;
+      float extra = std::max(0.0f, colW - total) / NB, bx = rightX;
+      for (int i = 0; i < NB; i++) {
+        float bw = i == NB - 1 ? W - M - bx : buttonWidth(bs[i].key, bs[i].label, size) + extra;
         touchButton(bx, btnTop, bw, btnBottom - btnTop, bs[i].key, bs[i].label, bs[i].code, size, true);
         bx += bw + GAP;
       }

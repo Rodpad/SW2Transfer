@@ -34,9 +34,12 @@ import collections
 import getpass
 import http.client
 import json
+import math
 import os
 import posixpath
 import queue
+import shutil
+import struct
 import sys
 import threading
 import time
@@ -110,6 +113,7 @@ class Client:
         self.key = f"{host}:{port}"
         self.token = load_tokens().get(self.key, {}).get("token")
         self.auth_lock = threading.Lock()
+        self.zstd = None  # a Zstd: uploads go compressed
 
     def login(self, seen):
         """Ask for the password (once, even with many connections waiting) and keep the sign-in."""
@@ -207,10 +211,201 @@ def q(path):
     return urllib.parse.quote(path)
 
 
+class Rate:
+    """How fast something moves, from its running total (as Rate in the Switch's
+    net.cpp): an average that forgets old samples over about 15 seconds."""
+
+    def __init__(self):
+        self.t = None
+
+    def add(self, now, v):
+        if self.t is None or now - self.t > 5 or v < self.v:
+            self.t = self.start = now
+            self.v, self.sum, self.w = v, 0.0, 0.0
+            return
+        dt = now - self.t
+        if dt < 0.2:
+            return
+        a = 1 - math.exp(-dt / 15)
+        self.sum += ((v - self.v) / dt - self.sum) * a
+        self.w += (1 - self.w) * a
+        self.t, self.v = now, v
+
+    def eta(self, left):
+        """Seconds, or -1: can't say (yet)."""
+        if self.t is None or self.t - self.start < 3 or not self.w or self.sum / self.w < 1024:
+            return -1
+        s = max(0, left) / (self.sum / self.w)
+        return s if s < 360000 else -1
+
+
+def time_left(sec):
+    if sec < 0:
+        return ""
+    step = 5 if sec < 60 else 10 if sec < 600 else 60
+    s = math.ceil(sec / step) * step
+    m = s // 60
+    if s <= 5:
+        return "a few seconds left"
+    if s < 60:
+        t = f"{s} s"
+    elif s < 600 and s % 60:
+        t = f"{m} min {s % 60} s"
+    elif s < 3600 or not m % 60:
+        t = f"{m} min" if s < 3600 else f"{m // 60} h"
+    else:
+        t = f"{m // 60} h {m % 60} min"
+    return t + " left"
+
+
+class QueueReport:
+    """Tells the Switch how far the whole queue is, for its screen: each request
+    carries the totals (?queue=, see QueueInfo in the Switch's net.h), and they
+    go on their own when no request has for a while, and at the end."""
+
+    def __init__(self, cl, prog, files):
+        self.cl, self.prog = cl, prog
+        self.files = self.left = files
+        self.id, self.n, self.sent = uuid.uuid4().hex[:20], 0, time.time()
+        self.lock = threading.Lock()
+        self.over = threading.Event()
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def param(self):
+        with self.lock:
+            self.n += 1
+            self.sent = time.time()
+            done, total = self.prog.done, self.prog.total
+            return f"{self.id}.{self.n}.{self.files}.{self.left}.0.{max(done, total)}.{done}"
+
+    def file_over(self, moved=True):
+        with self.lock:
+            self.left -= 1
+            if not moved:
+                self.files -= 1
+
+    def send(self, cl, end=None):
+        try:
+            cl.request("POST", f"/api/queue?queue={self.param()}" + (f"&end={end}" if end else ""),
+                       tries=3 if end else 1)  # (the end: after a long queue the Switch has closed this idle connection)
+        except Exception:  # noqa: BLE001  (only for the Switch's screen; an older SW2Transfer doesn't know it)
+            pass
+
+    def beat(self):
+        while not self.over.wait(1):
+            if time.time() - self.sent > 4:
+                self.send(self.cl)
+        self.cl.drop()
+
+    def end(self, how):
+        self.over.set()
+        self.send(self.cl, how)
+
+
+class Zstd:
+    """Compressed transfers (--zstd): a request's body is blocks of up to the size
+    the Switch says it takes, each compressed on its own (or sent as it is when that is not
+    at least 3% smaller) behind an 8-byte header: stored length (bit 31: not
+    compressed), original length."""
+
+    def __init__(self, cl, level):
+        info = cl.api("GET", "/api/info")
+        if not info.get("zstd"):
+            raise RuntimeError("this SW2Transfer can't take compressed transfers: leave out --zstd, or update SW2Transfer on the Switch")
+        self.block, self.level = info["zstd"], level
+        # uploads: a request of whole blocks, so the Switch writes no small pieces in between
+        self.fit = lambda chunk: max(1, chunk // self.block) * self.block
+        self.local = threading.local()
+        self.lock = threading.Lock()
+        self.seconds = 0.0  # spent compressing, all threads together
+        self.raw = self.wire = 0
+        self.downloads = bool(info.get("zstdDownload"))
+        self.down_raw = self.down_wire = 0
+        try:
+            from compression import zstd  # Python 3.14 and later
+            self.make = lambda: zstd.ZstdCompressor(level=level)
+            self.run = lambda c, d: c.compress(d, zstd.ZstdCompressor.FLUSH_FRAME)
+            self.undo = lambda d, n: zstd.decompress(d)
+        except ImportError:
+            try:
+                import zstandard
+            except ImportError:
+                raise RuntimeError("--zstd needs Python 3.14, or the zstandard package: python3 -m pip install zstandard")
+            self.make = lambda: zstandard.ZstdCompressor(level=level)
+            self.run = lambda c, d: c.compress(d)
+            self.undo = lambda d, n: zstandard.ZstdDecompressor().decompress(d, max_output_size=n)
+
+    def pack(self, data):
+        c = getattr(self.local, "c", None)
+        if c is None:
+            c = self.local.c = self.make()
+        t0 = time.perf_counter()
+        view, out = memoryview(data), []
+        for off in range(0, len(data), self.block):
+            d = view[off:off + self.block]
+            z = self.run(c, d)
+            if len(z) < len(d) * 0.97:
+                out += [struct.pack("<II", len(z), len(d)), z]
+            else:
+                out += [struct.pack("<II", len(d) | 1 << 31, len(d)), d]
+        body = b"".join(out)
+        with self.lock:
+            self.seconds += time.perf_counter() - t0
+            self.raw += len(data)
+            self.wire += len(body)
+        return body
+
+
+    def unpack(self, body, raw):
+        """A compressed download's blocks, back as the bytes they were."""
+        view, out, off = memoryview(body), [], 0
+        while off < len(body):
+            if len(body) - off < 8:
+                raise RuntimeError("bad compressed data from the Switch")
+            s, n = struct.unpack_from("<II", body, off)
+            off += 8
+            ln = s & 0x7FFFFFFF
+            d = view[off:off + ln]
+            off += ln
+            if len(d) != ln:
+                raise RuntimeError("bad compressed data from the Switch")
+            d = bytes(d) if s >> 31 else self.undo(bytes(d), n)
+            if len(d) != n:
+                raise RuntimeError("bad compressed data from the Switch")
+            out.append(d)
+        data = b"".join(out)
+        if len(data) != raw:
+            raise RuntimeError("bad compressed data from the Switch")
+        with self.lock:
+            self.down_raw += raw
+            self.down_wire += len(body)
+        return data
+
+
+def download_tag(cl):
+    """What to add to a download's address to ask for it compressed."""
+    return "&z=1" if cl.zstd and cl.zstd.downloads else ""
+
+
+def download_body(cl, r, data):
+    """A download's bytes, unpacked if the Switch sent them compressed."""
+    if r.getheader("X-SW2-Zstd") == "1" and r.status in (200, 206):
+        return cl.zstd.unpack(data, int(r.getheader("X-SW2-Raw")))
+    return data
+
+
+def upload_body(cl, data):
+    """(what to send, what to add to the address) for a piece of an upload."""
+    if not cl.zstd or not data:
+        return data, ""
+    return cl.zstd.pack(data), f"&z=1&raw={len(data)}"
+
+
 class Progress:
     def __init__(self, label, total):
         self.label, self.total, self.done = label, total, 0
         self.t0 = self.last = time.time()
+        self.rate = Rate()
         self.lock = threading.Lock()
 
     def add(self, n):
@@ -219,6 +414,7 @@ class Progress:
             now = time.time()
             if now - self.last > 0.25 or self.done >= self.total:
                 self.last = now
+                self.rate.add(now, self.done)
                 self.show()
 
     def show(self, final=False):
@@ -226,7 +422,9 @@ class Progress:
         pct = 100.0 * self.done / self.total if self.total else 100.0
         sp = self.done / el / (1 << 20)
         end = "\n" if final else "\r"
-        sys.stderr.write(f"\r  {self.label[:48]:<48} {pct:5.1f}%  {human(self.done):>10}  {sp:7.2f} MB/s ")
+        left = "" if final else time_left(self.rate.eta(self.total - self.done))
+        w = max(12, min(48, shutil.get_terminal_size().columns - 58))  # (a line that wraps can't be written over)
+        sys.stderr.write(f"\r  {self.label[:w]:<{w}} {pct:5.1f}%  {human(self.done):>10}  {sp:7.2f} MB/s  {left:<18}")
         sys.stderr.write(end)
         sys.stderr.flush()
 
@@ -290,8 +488,8 @@ def upload_file(cl, local, remote, n, chunk):
     try:
         def put(off):
             ln = min(chunk, size - off)
-            data = read_at(local, fd, ln, off)
-            r, body = cl.request("PUT", f"/ul{q(remote)}?offset={off}&total={size}&x={xid}", body=data,
+            data, z = upload_body(cl, read_at(local, fd, ln, off))
+            r, body = cl.request("PUT", f"/ul{q(remote)}?offset={off}&total={size}&x={xid}{z}", body=data,
                                  headers={"Content-Length": str(len(data)), "Content-Type": "application/octet-stream"})
             if r.status != 200:
                 raise RuntimeError(f"PUT {remote}@{off}: HTTP {r.status} {body[:200]!r}")
@@ -317,7 +515,8 @@ def download_file(cl, remote, local, n, chunk):
     try:
         def get(off):
             end = min(off + chunk, size) - 1
-            r, data = cl.request("GET", f"/dl{q(remote)}?x={xid}", headers={"Range": f"bytes={off}-{end}"})
+            r, data = cl.request("GET", f"/dl{q(remote)}?x={xid}{download_tag(cl)}", headers={"Range": f"bytes={off}-{end}"})
+            data = download_body(cl, r, data)
             if r.status not in (200, 206) or len(data) != end - off + 1:
                 raise RuntimeError(f"GET {remote}@{off}: HTTP {r.status}, {len(data)} bytes")
             write_at(local, fd, data, off)
@@ -367,6 +566,7 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     total = sum(size for _, _, size in jobs)
     label = os.path.basename(jobs[0][0].rstrip("/")) if len(jobs) == 1 else f"{len(jobs)} files"
     prog = Progress(label, total)
+    rep = QueueReport(cl, prog, len(jobs))
     policy = [on_exists]
     ask_lock = threading.Lock()
     skipped = []
@@ -412,14 +612,17 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
             with open(f.src, "rb") as fh:
                 data = fh.read()
             # no offset: the Switch creates (or replaces) the file in this one request
-            r, body = cl.request("PUT", f"/ul{q(f.dst)}?total={len(data)}&x={f.xid}", body=data,
+            size = len(data)
+            data, z = upload_body(cl, data)
+            r, body = cl.request("PUT", f"/ul{q(f.dst)}?total={size}&x={f.xid}&queue={rep.param()}{z}", body=data,
                                  headers={"Content-Length": str(len(data)), "Content-Type": "application/octet-stream"})
             if r.status != 200:
                 raise RuntimeError(f"PUT {f.dst}: HTTP {r.status} {body[:200]!r}")
         else:
-            r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}")
+            r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}&queue={rep.param()}{download_tag(cl)}")
             if r.status in (403, 404):
                 raise Unreadable(f"{f.src}: {server_error(r, data)}")
+            data = download_body(cl, r, data)
             if r.status != 200 or len(data) != f.size:
                 raise RuntimeError(f"GET {f.src}: HTTP {r.status}, {len(data)} bytes")
             os.makedirs(os.path.dirname(os.path.abspath(f.dst)), exist_ok=True)
@@ -442,13 +645,14 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     def move_chunk(f, off):
         ln = min(chunk, f.size - off)
         if upload:
-            data = read_at(f.src, f.fd, ln, off)
-            r, body = cl.request("PUT", f"/ul{q(f.dst)}?offset={off}&total={f.size}&x={f.xid}", body=data,
+            data, z = upload_body(cl, read_at(f.src, f.fd, ln, off))
+            r, body = cl.request("PUT", f"/ul{q(f.dst)}?offset={off}&total={f.size}&x={f.xid}&queue={rep.param()}{z}", body=data,
                                  headers={"Content-Length": str(len(data)), "Content-Type": "application/octet-stream"})
             if r.status != 200:
                 raise RuntimeError(f"PUT {f.dst}@{off}: HTTP {r.status} {body[:200]!r}")
         else:
-            r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}", headers={"Range": f"bytes={off}-{off + ln - 1}"})
+            r, data = cl.request("GET", f"/dl{q(f.src)}?x={f.xid}&queue={rep.param()}{download_tag(cl)}", headers={"Range": f"bytes={off}-{off + ln - 1}"})
+            data = download_body(cl, r, data)
             if r.status not in (200, 206) or len(data) != ln:
                 raise RuntimeError(f"GET {f.src}@{off}: HTTP {r.status}, {len(data)} bytes")
             write_at(f.dst, f.fd, data, off)
@@ -481,6 +685,7 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     def finish(f):  # with cv held
         close(f)
         active.remove(f)
+        rep.file_over()
         cv.notify_all()
 
     def worker():
@@ -495,6 +700,7 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
                         skipped.append(f)
                         with prog.lock:
                             prog.total -= f.size
+                        rep.file_over(moved=False)
                         with cv:
                             active.remove(f)
                             cv.notify_all()
@@ -527,6 +733,7 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
                 unreadable.append((f, str(e)))
                 with prog.lock:
                     prog.total -= f.size
+                rep.file_over(moved=False)
                 with cv:
                     active.remove(f)
                     cv.notify_all()
@@ -539,8 +746,16 @@ def transfer_batch(cl, jobs, n, chunk, upload, on_exists=None):
     ts = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, n))]
     for t in ts:
         t.start()
-    for t in ts:
-        t.join()
+    try:
+        for t in ts:
+            t.join()
+    except KeyboardInterrupt:  # Ctrl+C: each connection ends with the piece it is moving
+        with cv:
+            errors.insert(0, KeyboardInterrupt())
+            cv.notify_all()
+        for t in ts:
+            t.join(10)
+    rep.end("cancelled" if any(isinstance(e, (Cancelled, KeyboardInterrupt)) for e in errors) else "failed" if errors else "finished")
     if errors:
         for f in list(active):
             close(f)
@@ -583,6 +798,227 @@ def remote_entry(cl, path):
     return None
 
 
+
+# ---- file names Switch 2 can't store
+# Switch 2 reads a name's UTF-8 as Shift-JIS: any non-ASCII character is stored
+# garbled and the file is left out of every folder list (some names are refused).
+# Same table as the web page.
+PLAIN_TABLE = {int(k, 16): v for k, v in (e.split("=", 1) for e in "a0= ;a1=!;a2=c;a3=GBP;a4=_;a5=JPY;a6=_;a7=S;a8=;a9=(c);aa=a;ab=';ac=-;ad=;ae=(R);af=;b0=deg;b1=+-;b2=2;b3=3;b4=;b5=u;b6=P;b7=.;b8=;b9=1;ba=o;bb=';bc=1-4;bd=1-2;be=3-4;bf=_;c0=A;c1=A;c2=A;c3=A;c4=A;c5=A;c6=AE;c7=C;c8=E;c9=E;ca=E;cb=E;cc=I;cd=I;ce=I;cf=I;d0=D;d1=N;d2=O;d3=O;d4=O;d5=O;d6=O;d7=x;d8=O;d9=U;da=U;db=U;dc=U;dd=Y;de=Th;df=ss;e0=a;e1=a;e2=a;e3=a;e4=a;e5=a;e6=ae;e7=c;e8=e;e9=e;ea=e;eb=e;ec=i;ed=i;ee=i;ef=i;f0=d;f1=n;f2=o;f3=o;f4=o;f5=o;f6=o;f7=-;f8=o;f9=u;fa=u;fb=u;fc=u;fd=y;fe=th;ff=y;100=A;101=a;102=A;103=a;104=A;105=a;106=C;107=c;108=C;109=c;10a=C;10b=c;10c=C;10d=c;10e=D;10f=d;110=D;111=d;112=E;113=e;114=E;115=e;116=E;117=e;118=E;119=e;11a=E;11b=e;11c=G;11d=g;11e=G;11f=g;120=G;121=g;122=G;123=g;124=H;125=h;126=H;127=h;128=I;129=i;12a=I;12b=i;12c=I;12d=i;12e=I;12f=i;130=I;131=i;132=IJ;133=ij;134=J;135=j;136=K;137=k;138=k;139=L;13a=l;13b=L;13c=l;13d=L;13e=l;141=L;142=l;143=N;144=n;145=N;146=n;147=N;148=n;14a=N;14b=n;14c=O;14d=o;14e=O;14f=o;150=O;151=o;152=OE;153=oe;154=R;155=r;156=R;157=r;158=R;159=r;15a=S;15b=s;15c=S;15d=s;15e=S;15f=s;160=S;161=s;162=T;163=t;164=T;165=t;166=T;167=t;168=U;169=u;16a=U;16b=u;16c=U;16d=u;16e=U;16f=u;170=U;171=u;172=U;173=u;174=W;175=w;176=Y;177=y;178=Y;179=Z;17a=z;17b=Z;17c=z;17d=Z;17e=z;17f=s;1a0=O;1a1=o;1af=U;1b0=u;1c4=DZ;1c5=Dz;1c6=dz;1c7=LJ;1c8=Lj;1c9=lj;1ca=NJ;1cb=Nj;1cc=nj;1cd=A;1ce=a;1cf=I;1d0=i;1d1=O;1d2=o;1d3=U;1d4=u;1d5=U;1d6=u;1d7=U;1d8=u;1d9=U;1da=u;1db=U;1dc=u;1de=A;1df=a;1e0=A;1e1=a;1e6=G;1e7=g;1e8=K;1e9=k;1ea=O;1eb=o;1ec=O;1ed=o;1f0=j;1f1=DZ;1f2=Dz;1f3=dz;1f4=G;1f5=g;1f8=N;1f9=n;1fa=A;1fb=a;200=A;201=a;202=A;203=a;204=E;205=e;206=E;207=e;208=I;209=i;20a=I;20b=i;20c=O;20d=o;20e=O;20f=o;210=R;211=r;212=R;213=r;214=U;215=u;216=U;217=u;218=S;219=s;21a=T;21b=t;21e=H;21f=h;226=A;227=a;228=E;229=e;22a=O;22b=o;22c=O;22d=o;22e=O;22f=o;230=O;231=o;232=Y;233=y;2010=-;2011=-;2012=-;2013=-;2014=-;2015=-;2018=';2019=';201a=';201b=';201c=';201d=';201e=';201f=';2022=-;2026=...;2032=';2033=';2039=';203a=';20ac=EUR;2122=TM;2160=I;2161=II;2162=III;2163=IV;2164=V;2212=-;3000= ;301c=~;30fb=.;ff5e=~".split(";"))}
+
+
+def plain_name(n):
+    out, fill = [], False
+    for ch in n:
+        cp = ord(ch)
+        if cp < 0x80:
+            rep = ch
+        elif 0x300 <= cp <= 0x36F:
+            rep = ""
+        elif 0xFF01 <= cp <= 0xFF5E:
+            rep = chr(cp - 0xFEE0)
+        else:
+            rep = PLAIN_TABLE.get(cp)
+        if rep is not None:
+            out.append(rep)
+            fill = False
+        elif not fill:
+            out.append("_")
+            fill = True
+    return "".join("_" if c in '\\/:*?"<>|' else c for c in "".join(out)) or "_"
+
+
+class NamesCancelled(Exception):
+    """Cancel the transfer queue, chosen while asking about names: nothing was sent."""
+
+
+class Namer:
+    """Settles the names of new files and folders on the Switch: names the
+    Switch 2 can't read are collected first, then asked about all at once,
+    unless --names says what to do."""
+    KEEP_NOTE = "You won't see it on your Switch 2. You'll need to put the SD card in a computer to remove it."
+
+    def __init__(self, cl, mode):
+        self.cl, self.entries, self.renamed = cl, {}, []
+        self.mode = mode or "ask"
+
+    def exists(self, path):
+        try:
+            self.cl.api("GET", "/api/list", path=path)  # a folder (even one Switch 2 hides)
+            return True
+        except RuntimeError:
+            return False
+
+    def collect(self, path, folder=False):
+        """Notes each part of path that needs asking about."""
+        parts = path.split("/")
+        for i, seg in enumerate(parts):
+            orig = "/".join(parts[:i + 1])
+            if seg.isascii() or orig in self.entries:
+                continue
+            last = i == len(parts) - 1
+            # (an existing folder keeps its name: it is already there)
+            self.entries[orig] = {"seg": seg, "folder": folder or not last, "value": seg if self.exists(orig) else None, "choice": None}
+
+    def _shown(self):
+        """What is asked about: not what is in a folder that won't be uploaded."""
+        todo = [(o, e) for o, e in self.entries.items() if e["choice"] != "known"]
+        skipped = [o for o, e in todo if e["folder"] and e["choice"] == "skip"]
+        return [(o, e) for o, e in todo if not any(o.startswith(f + "/") for f in skipped)]
+
+    @staticmethod
+    def _say(text=""):
+        print(text, file=sys.stderr)
+
+    @staticmethod
+    def _read(prompt):
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+        line = sys.stdin.readline()
+        if not line:
+            raise NamesCancelled()
+        return line.strip()
+
+    def settle(self, single=False):
+        """Asks about every name collected and not yet settled."""
+        new = [e for e in self.entries.values() if e["choice"] is None]
+        for e in self.entries.values():
+            if e["value"] is not None and e["choice"] is None:
+                e["choice"] = "known"
+        new = [e for e in new if e["choice"] is None]
+        if not new:
+            return
+        for e in new:
+            e["choice"], e["text"] = "rename", plain_name(e["seg"])
+        mode = self.mode
+        if mode == "ask" and not sys.stdin.isatty():
+            sys.exit(f"\u201c{new[0]['seg']}\u201d has characters or symbols in its name that the Switch 2 can't read. Choose what to do with --names plain, keep or skip")
+        if mode in ("keep", "skip"):
+            for e in new:
+                e["choice"] = mode
+        elif mode == "ask":
+            self._ask(single)
+        for o, e in self.entries.items():
+            if e["choice"] == "known":
+                continue
+            e["value"] = None
+        for o, e in self._shown():
+            e["value"] = None if e["choice"] == "skip" else e["seg"] if e["choice"] == "keep" else e["text"]
+            if e["value"] is not None and e["value"] != e["seg"]:
+                self.renamed.append((e["seg"], e["value"]))
+            e["choice"] = "known"
+        for e in self.entries.values():
+            e["choice"] = "known"
+
+    def _ask(self, single):
+        while True:  # the first screen
+            shown = [e for _o, e in self._shown()]
+            n, folders = len(shown), sum(e["folder"] for e in shown)
+            noun = ("folder" if folders else "file") if n == 1 else "folders" if folders == n else "files and folders" if folders else "files"
+            ex = shown[0]
+            self._say()
+            self._say(f"Rename this {noun}?" if n == 1 else f"Rename {n} {noun}?")
+            self._say(f"The Switch 2 can't read some of the characters or symbols in {'its name' if n == 1 else 'their names'}.")
+            self._say(("" if n == 1 else "For example, ") + f"\u201c{ex['seg']}\u201d will become \u201c{plain_name(ex['seg'])}\u201d.")
+            self._say(f"  1  Automatically rename{'' if n == 1 else ' all'}")
+            self._say("  2  More options...")
+            self._say(f"  3  Cancel{'' if single else ' transfer queue'}")
+            c = self._read("Choose 1-3 [1]: ") or "1"
+            if c == "1":
+                for e in shown:
+                    e["choice"], e["text"] = "rename", plain_name(e["seg"])
+                return
+            if c == "3":
+                raise NamesCancelled()
+            if c == "2" and self._more(single):
+                return
+
+    def _more(self, single):
+        """One file at a time. True when done, False: back to the first screen."""
+        i = 0
+        while True:
+            shown = [(o, e) for o, e in self._shown()]
+            if i >= len(shown):
+                return True
+            o, e = shown[i]
+            n = len(shown)
+            what = "folder" if e["folder"] else "file"
+            self._say()
+            self._say(f"What should happen to \u201c{e['seg']}\u201d?" + (f" ({what.capitalize()} {i + 1} of {n})" if n > 1 else ""))
+            cur = {"rename": "1", "skip": "2", "keep": "3"}[e["choice"]]
+            self._say(f"  1  Rename it to \u201c{e['text']}\u201d (you can type another name next)")
+            if not single:
+                self._say("  2  Don't upload it")
+            self._say(f"  3  {'Keep its current name' if single else 'Upload it with its current name'}. {self.KEEP_NOTE}")
+            self._say("  b  Back")
+            c = self._read(f"Choose {'1 or 3' if single else '1-3'}, or b to go back [{cur}]: ").lower() or cur
+            if c == "b":
+                if i == 0:
+                    return False
+                i -= 1
+                continue
+            if c == "1":
+                while True:
+                    t = self._read(f"New name [{e['text']}]: ") or e["text"]
+                    err = self._problem(o, e, t)
+                    if not err:
+                        break
+                    self._say(err)
+                e["choice"], e["text"] = "rename", t
+            elif c == "2" and not single:
+                e["choice"] = "skip"
+            elif c == "3":
+                e["choice"] = "keep"
+            else:
+                continue
+            i += 1
+
+    def _problem(self, orig, e, t):
+        if any(ch in t for ch in '\\/:*?"<>|'):
+            return 'A name can\'t have any of these in it: \\ / : * ? " < > |'
+        if not t.isascii():
+            return "This name still has characters or symbols the Switch 2 can't read."
+        parent = orig.rsplit("/", 1)[0] if "/" in orig else ""
+        for o, x in self._shown():
+            if x is not e and x["choice"] == "rename" and (o.rsplit("/", 1)[0] if "/" in o else "") == parent and x["text"].lower() == t.lower():
+                return "Another file in this upload already has this name."
+        return ""
+
+    def resolve(self, path):
+        """path with every part settled; None if skipped."""
+        out = []
+        parts = path.split("/")
+        for i, seg in enumerate(parts):
+            orig = "/".join(parts[:i + 1])
+            if seg.isascii():
+                out.append(seg)
+                continue
+            v = self.entries[orig]["value"]
+            if v is None:
+                return None
+            out.append(v)
+        return "/".join(out)
+
+    def path(self, path, folder=False, single=False):
+        self.collect(path, folder)
+        self.settle(single)
+        return self.resolve(path)
+
+    def name(self, name, single=False):
+        e = {"seg": name}
+        if name.isascii():
+            return name
+        key = "\0" + name  # (not a path on the Switch)
+        self.entries[key] = {"seg": name, "folder": False, "value": None, "choice": None}
+        self.settle(single)
+        return self.entries[key]["value"]
+
+    def report(self):
+        if self.renamed:
+            print("Renamed (the Switch 2 can't read some characters or symbols in the original names):", file=sys.stderr)
+            for old, new in self.renamed:
+                print(f"  {old} -> {new}", file=sys.stderr)
+
+
 def remote_kind(cl, path):
     e = remote_entry(cl, path)
     return None if e is None else ("dir" if e["dir"] else "file")
@@ -595,25 +1031,36 @@ def cmd_put(cl, a):
     t0, total = time.time(), 0
     # Several sources, a folder source or a trailing "/" mean "into this
     # folder" (created if needed); one file to a new name means "save as".
+    namer = Namer(cl, a.names)
     into = len(srcs) > 1 or dest.endswith("/") or any(os.path.isdir(x) for x in srcs) or remote_kind(cl, dest) == "dir"
-    if into:
-        cl.api("POST", "/api/mkdir", path=dest.rstrip("/") or "/")
-    jobs = []  # (local, remote, size)
+    # First every name, raw; then one question about all that need it; then the real names.
+    raw_dest = dest.rstrip("/") or "/"
+    raw_folders = [raw_dest] if into else []
+    raw_jobs = []  # (local, remote, size)
     for s in srcs:
         s = s.rstrip("/\\") or s
         if os.path.isdir(s):
             base = os.path.basename(os.path.abspath(s))
             for root, _dirs, files in os.walk(s):
                 rel = os.path.relpath(root, s).replace(os.sep, "/")  # Switch paths use "/"
-                rdir = "/".join(p for p in (dest.rstrip("/"), base, "" if rel == "." else rel) if p)
-                cl.api("POST", "/api/mkdir", path=rdir or "/")
+                rdir = dest.rstrip("/") + "/" + "/".join(p for p in (base, "" if rel == "." else rel) if p)  # (dest "/" too)
+                raw_folders.append(rdir or "/")
                 for f in sorted(files):
                     if f.startswith("._") or f == ".DS_Store":
                         continue
-                    jobs.append((os.path.join(root, f), rdir + "/" + f, os.path.getsize(os.path.join(root, f))))
+                    raw_jobs.append((os.path.join(root, f), rdir + "/" + f, os.path.getsize(os.path.join(root, f))))
         else:
-            target = dest.rstrip("/") + "/" + os.path.basename(s) if into else dest
-            jobs.append((s, target, os.path.getsize(s)))
+            raw_jobs.append((s, dest.rstrip("/") + "/" + os.path.basename(s) if into else dest, os.path.getsize(s)))
+    for d in raw_folders:
+        namer.collect(d, folder=True)
+    for _l, r, _n in raw_jobs:
+        namer.collect(r)
+    namer.settle()
+    folders = [x for x in (namer.resolve(d) for d in raw_folders) if x is not None]  # (a skipped folder: what is in it too)
+    jobs = [(l, x, n) for l, r, n in raw_jobs for x in [namer.resolve(r)] if x is not None]
+    namer.report()
+    for d in folders:
+        cl.api("POST", "/api/mkdir", path=d)
     total += transfer_batch(cl, jobs, a.connections, a.chunk, upload=True, on_exists=a.on_exists)
     el = time.time() - t0
     print(f"uploaded {human(total)} in {el:.1f} s = {total / max(el, 1e-6) / (1 << 20):.2f} MB/s with {a.connections} connections")
@@ -693,7 +1140,7 @@ def cmd_get_zip(cl, srcs, dest, on_exists):
     prog = Progress(zname, size)
     done = 0
     try:
-        c.request("GET", f"/zip/{j['token']}/{urllib.parse.quote(zname)}", headers=h)
+        c.request("GET", f"/zip/{j['token']}/{urllib.parse.quote(zname)}?queue={uuid.uuid4().hex[:20]}.1.{max(1, j['files'])}.{max(1, j['files'])}.0.{size}.0", headers=h)
         r = c.getresponse()
         if r.status != 200:
             raise RuntimeError(f"zip: HTTP {r.status} {r.read()[:200]!r}")
@@ -841,7 +1288,11 @@ def main():
     p.add_argument("--port", type=int, default=6967)
     p.add_argument("-n", "--connections", type=int, default=8, help="connections for a transfer, 1 to 8 (default 8)")
     p.add_argument("--chunk", type=parse_size, default=2 << 20)
+    p.add_argument("--zstd", type=int, nargs="?", const=1, metavar="LEVEL",
+                   help="upload and download: compress on the way (needs the zstandard package, or Python 3.14); level 1 (default, fastest) to 19 for uploads, downloads are always at 1")
     p.add_argument("-r", "--recursive", action="store_true")
+    p.add_argument("--names", choices=["ask", "plain", "keep", "skip"],
+                   help="file names with characters or symbols the Switch 2 can't read (curly quotes, long dashes, accents...): ask (default), plain (rename, e.g. Cancion for Canci\u00f3n), keep, or skip those files")
     p.add_argument("--zip", action="store_true", help="download: everything as one zip (folders kept)")
     p.add_argument("--overwrite-existing", dest="on_exists", action="store_const", const="overwrite",
                    help="replace files that already exist at the destination (no question)")
@@ -863,13 +1314,26 @@ def main():
     cl = Client(a.host, a.port)
     try:
         if a.cmd in ("upload", "put"):  # put/get: older names
+            if a.zstd is not None:
+                cl.zstd = Zstd(cl, a.zstd)
+                a.chunk = cl.zstd.fit(a.chunk)
             cmd_put(cl, a)
+            if cl.zstd and cl.zstd.raw:
+                z = cl.zstd
+                print(f"sent {human(z.wire)} for {human(z.raw)} ({100 * z.wire / z.raw:.0f}%), zstd level {z.level}")
         elif a.cmd in ("download", "get"):
+            if a.zstd is not None and not a.zip:
+                cl.zstd = Zstd(cl, a.zstd)
             cmd_get(cl, a)
+            if cl.zstd and cl.zstd.down_raw:
+                z = cl.zstd
+                print(f"received {human(z.down_wire)} for {human(z.down_raw)} ({100 * z.down_wire / z.down_raw:.0f}%), zstd level 1")
         elif a.cmd == "ls":
             cmd_ls(cl, a)
         elif a.cmd == "mkdir":
+            namer = Namer(cl, a.names)
             for x in a.paths:
+                x = namer.path(x, folder=True, single=True)
                 cl.api("POST", "/api/mkdir", path=x)
                 print(f"made {x}")
         elif a.cmd == "rm":
@@ -877,8 +1341,13 @@ def main():
                 cl.api("POST", "/api/delete", path=x, recursive="1" if a.recursive else "0")
                 print(f"deleted {x}")
         elif a.cmd == "mv":
-            cl.api("POST", "/api/rename", **{"from": a.paths[0], "to": a.paths[1]})
-            print(f"moved {a.paths[0]} -> {a.paths[1]}")
+            to = a.paths[1]
+            name = Namer(cl, a.names).name(posixpath.basename(to), single=True)
+            if name is None:
+                return  # (from: any existing name, even a hidden one)
+            to = posixpath.join(posixpath.dirname(to), name)
+            cl.api("POST", "/api/rename", **{"from": a.paths[0], "to": to})
+            print(f"moved {a.paths[0]} -> {to}")
         elif a.cmd == "checksum":
             cmd_checksum(cl, a)
         elif a.cmd == "logout":
@@ -896,6 +1365,8 @@ def main():
             print(json.dumps(info, indent=2))
             if info.get("background"):
                 print("Served by the SW2Transfer background plugin (runs from startup, without the app open).")
+    except NamesCancelled:
+        sys.exit("cancelled, nothing was uploaded")
     except Cancelled:
         sys.exit("\ncancelled (unfinished files removed)")
     except RuntimeError as e:

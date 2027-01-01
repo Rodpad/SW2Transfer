@@ -13,6 +13,7 @@
 #include <thread>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -57,14 +58,28 @@ static void pinThread(int core) {
 
 // ------------------------------------------------------------------ log
 static std::mutex logMu;
-static std::deque<std::string> logLines;
-static FILE* logFile = nullptr;
-void setLogFile(const char* path) { std::lock_guard<std::mutex> lk(logMu); logFile = fopen(path, "a"); }
-// Closes the log file (lines still go to the in-memory log). The plugin core
-// MUST call this before it unmounts the SD card: a file left open is closed
-// by the C library at exit, after FS has gone, and in the plugin that halts
-// the console (see leave() in plugin/plugin_main.cpp).
-void closeLogFile() { std::lock_guard<std::mutex> lk(logMu); if (logFile) fclose(logFile); logFile = nullptr; }
+struct LogLine { double t; std::string s; };  // seconds since start
+static std::deque<LogLine> logLines;
+// The file is only open while a line is written, so that it can be opened from
+// the web page meanwhile (a file open for writing can't be). While somebody
+// reads it, it can't be written: those lines wait for the next one.
+static char logPath[128] = "";
+static size_t logWaiting = 0;  // the last lines of logLines, not in the file yet
+static void writeLogLocked() {
+  if (!logPath[0] || !logWaiting) return;
+  FILE* f = fopen(logPath, "a");
+  if (!f) return;
+  for (size_t i = logLines.size() - std::min(logWaiting, logLines.size()); i < logLines.size(); i++)
+    fprintf(f, "[%8.1f] %s\n", logLines[i].t, logLines[i].s.c_str());
+  fclose(f);
+  logWaiting = 0;
+}
+void setLogFile(const char* path) { std::lock_guard<std::mutex> lk(logMu); snprintf(logPath, sizeof logPath, "%s", path); }
+// No more lines go to the file (they still go to the in-memory log). The plugin
+// core MUST call this before it unmounts the SD card: nothing may touch the
+// card after FS has gone, in the plugin that halts the console (see leave()
+// in plugin/plugin_main.cpp).
+void closeLogFile() { std::lock_guard<std::mutex> lk(logMu); writeLogLocked(); logPath[0] = 0; }
 void rotateLog(const char* path, const char* prev) {
   remove(prev);
   if (rename(path, prev) != 0) remove(path);  // (no last log, or it can't be moved: start empty anyway)
@@ -75,10 +90,16 @@ void logf(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
   std::lock_guard<std::mutex> lk(logMu);
   // Never throws: it is called where running out of memory is being handled.
-  try { logLines.push_back(b); } catch (const std::bad_alloc&) { logLines.clear(); }
-  while (logLines.size() > 200) logLines.pop_front();
   static const double t0 = nowSec();
-  if (logFile) { fprintf(logFile, "[%8.1f] %s\n", nowSec() - t0, b); fflush(logFile); }  // seconds since start
+  const double t = nowSec() - t0;
+  try { logLines.push_back({t, b}); logWaiting++; writeLogLocked(); }
+  catch (const std::bad_alloc&) {
+    writeLogLocked();
+    logLines.clear(); logWaiting = 0;
+    if (logPath[0]) if (FILE* f = fopen(logPath, "a")) { fprintf(f, "[%8.1f] %s\n", t, b); fclose(f); }
+  }
+  while (logLines.size() > 200) logLines.pop_front();
+  logWaiting = std::min(logWaiting, logLines.size());
 #ifndef __SWITCH__
   fprintf(stderr, "%s\n", b);
 #endif
@@ -86,7 +107,7 @@ void logf(const char* fmt, ...) {
 std::vector<std::string> recentLog(int n) {
   std::lock_guard<std::mutex> lk(logMu);
   std::vector<std::string> out;
-  for (int i = (int)logLines.size() - n; i < (int)logLines.size(); i++) if (i >= 0) out.push_back(logLines[i]);
+  for (int i = (int)logLines.size() - n; i < (int)logLines.size(); i++) if (i >= 0) out.push_back(logLines[i].s);
   return out;
 }
 
@@ -120,6 +141,214 @@ static void forgetFinishedLocked(double t) {
   transfers.erase(std::remove_if(transfers.begin(), transfers.end(), [&](const TransferRef& x) { return drop && over(x) && drop--; }), transfers.end());
 }
 
+// ------------------------------------------------------------------ queue
+void Rate::add(double now, double value, double tau) {
+  // After a break (the console slept, or nobody asked) it starts again.
+  if (t == 0 || now - t > 5 || value < v) { t = start = now; v = value; sum = weight = 0; return; }
+  const double dt = now - t;
+  if (dt < 0.2) return;
+  const double a = 1 - exp(-dt / tau);
+  sum += ((value - v) / dt - sum) * a;
+  weight += (1 - weight) * a;
+  t = now; v = value;
+}
+double Rate::eta(double left) const {
+  if (t - start < 2 || get() < 1024) return -1;  // too early, or as good as stopped
+  const double s = left > 0 ? left / get() : 0;
+  return s < 100 * 3600 ? s : -1;
+}
+void etaText(double seconds, char* out, size_t n) {
+  if (!n) return;
+  out[0] = 0;
+  if (!(seconds >= 0)) return;
+  // Rounded, more the longer it is, so that it counts down calmly.
+  const double step = seconds < 60 ? 5 : seconds < 600 ? 10 : 60;
+  const long s = (long)(ceil(seconds / step) * step);
+  if (s <= 5) snprintf(out, n, "a few seconds");
+  else if (s < 60) snprintf(out, n, "%ld s", s);
+  else if (s < 600 && s % 60) snprintf(out, n, "%ld min %ld s", s / 60, s % 60);
+  else if (s < 3600) snprintf(out, n, "%ld min", s / 60);
+  else if (s / 60 % 60) snprintf(out, n, "%ld h %ld min", s / 3600, s / 60 % 60);
+  else snprintf(out, n, "%ld h", s / 3600);
+}
+
+// All under statMu, in fixed memory.
+struct ClientQueue {
+  uint64_t uid = 0;       // 0: free
+  char id[24] = "";       // the client's; "": transfers whose client reports nothing
+  unsigned report = 0;    // the latest report counted (they can arrive out of order)
+  int files = 0, left = 0, failed = 0;
+  int64_t total = 0, done = 0;
+  double last = 0;        // when something last moved or was reported
+  Rate rate;
+  bool waiting = false;   // the client is waiting for its user to answer a question: no estimate
+  bool known() const { return id[0] != 0; }
+};
+static ClientQueue queues[8];
+static char cancelledQueues[8][24]; static int cancelledAt = 0;  // a late report must not bring one back
+static uint64_t queueUid = 0;
+static struct {
+  QueueInfo info;         // running: the sums of its client queues that have ended; ended: how it ended
+  double started = 0, ended = 0, lastUp = -100, lastDown = -100, ticked = 0, moved = 0;
+  bool cancelled = false, gone = false;
+  Rate speed;
+} session;
+// A small file takes longer than its bytes say: each one counts as this much more.
+static const double FILE_COST = 256 * 1024;
+static double queueWork(const ClientQueue& q) { return (double)q.done + FILE_COST * (q.files - q.left); }
+
+static ClientQueue* queueOpenLocked(const char* id, double t) {
+  ClientQueue* s = nullptr;
+  for (auto& q : queues) {
+    if (q.uid && !strcmp(q.id, id)) return &q;
+    if (!q.uid && !s) s = &q;
+  }
+  if (!s) return nullptr;
+  if (session.info.state != QueueInfo::RUNNING) {
+    const uint64_t n = session.info.id + 1;
+    session.info = QueueInfo();
+    session.info.id = n; session.info.state = QueueInfo::RUNNING;
+    session.info.total = 0; session.info.files = 0;
+    session.started = session.moved = t; session.cancelled = session.gone = false;
+    session.lastUp = session.lastDown = -100;
+  }
+  *s = ClientQueue();
+  s->uid = ++queueUid; s->last = t;
+  snprintf(s->id, sizeof s->id, "%s", id);
+  return s;
+}
+static void queueCloseLocked(ClientQueue& q, QueueInfo::State how, double t) {
+  QueueInfo& i = session.info;
+  if (!q.known()) q.total = q.done;
+  if (how == QueueInfo::FINISHED) { q.done = q.total; q.left = 0; }  // (the client knows best)
+  if (how == QueueInfo::CANCELLED) session.cancelled = true;
+  if (how == QueueInfo::FAILED) { session.gone = true; q.failed += q.left; q.left = 0; }
+  i.done += std::min(q.done, q.total); i.total += q.total;
+  i.files += q.files; i.filesFailed += q.failed;
+  i.filesDone += std::max(0, q.files - q.left - q.failed);
+  q.uid = 0;
+  for (auto& o : queues) if (o.uid) return;
+  i.state = session.cancelled ? QueueInfo::CANCELLED : session.gone || i.filesFailed ? QueueInfo::FAILED : QueueInfo::FINISHED;
+  i.filesLeft = std::max(0, i.files - i.filesDone - i.filesFailed);
+  i.seconds = std::max(0.0, session.moved - session.started);
+  session.ended = t;
+}
+// Counts what has moved since the last time, and ends the queues that are over.
+static void queueTickLocked(double t) {
+  const bool gap = t - session.ticked > 5;
+  session.ticked = t;
+  session.speed.add(t, (double)(g_bytesUp + g_bytesDown), 2);
+  for (auto& q : queues) if (!q.known()) q.left = 0;  // (counted again: the files on their way)
+  for (auto& p : transfers) {
+    Transfer& x = *p;
+    if (x.copy || x.queue == UINT64_MAX) continue;
+    if (!x.queue) {
+      // Its first request may be about to say which queue it is from.
+      if (t - x.started < 0.5) continue;
+      if (x.cancelled || (x.conns <= 0 && t - x.lastActive > 3)) { x.queue = UINT64_MAX; continue; }  // over
+      ClientQueue* q = queueOpenLocked("", t);
+      if (!q) continue;
+      x.queue = q->uid; q->files++;
+    }
+    for (auto& q : queues) {
+      if (q.uid != x.queue) continue;
+      const int64_t b = x.bytes;
+      q.done += b - x.queueSeen; x.queueSeen = b;
+      q.last = std::max(q.last, x.conns > 0 ? t : x.lastActive);
+      session.moved = std::max(session.moved, x.conns > 0 ? t : x.lastActive);
+      if (!q.known() && x.conns > 0) q.left++;
+      if (x.conns > 0 || t - x.lastActive < 1.5) (x.upload ? session.lastUp : session.lastDown) = t;
+    }
+  }
+  for (auto& q : queues) {
+    if (!q.uid) continue;
+    if (q.waiting) q.rate = Rate();  // starts again when the client carries on
+    else q.rate.add(t, queueWork(q), 8);
+    if (gap) q.last = t;  // (the console may have slept)
+    const double idle = t - q.last;
+    if (!q.known()) { if (idle > 3) queueCloseLocked(q, QueueInfo::FINISHED, t); }
+    else if (idle > 6 && q.done >= q.total && q.total > 0) queueCloseLocked(q, QueueInfo::FINISHED, t);  // (a browser's own download doesn't tell; an open queue does, every 4 s)
+    else if (idle > 20) queueCloseLocked(q, QueueInfo::FAILED, t);  // the client has gone
+  }
+}
+static ClientQueue* queueReportLocked(const std::string& report, const std::string& end, double t) {
+  char id[24]; unsigned n; int files, left, failed, used = 0; long long total, done;
+  if (sscanf(report.c_str(), "%23[0-9A-Za-z].%u.%d.%d.%d.%lld.%lld%n", id, &n, &files, &left, &failed, &total, &done, &used) != 7) return nullptr;
+  const bool waiting = used > 0 && report.compare((size_t)used, std::string::npos, ".w") == 0;  // (older clients send nothing after done)
+  if (left < 0 || failed < 0 || files < left || files - left < failed || done < 0 || total < done) return nullptr;
+  for (auto& c : cancelledQueues) if (!strcmp(c, id)) return nullptr;
+  ClientQueue* q = nullptr;
+  for (auto& o : queues) if (o.uid && !strcmp(o.id, id)) q = &o;
+  if (!q && !end.empty()) return nullptr;
+  if (!q && !(q = queueOpenLocked(id, t))) return nullptr;
+  q->last = t;
+  if (n > q->report || !q->report) {
+    q->report = n;
+    q->files = files; q->left = left; q->failed = failed; q->total = total;
+    q->done = std::max<int64_t>(q->done, done);
+    q->waiting = waiting;
+    if (!q->rate.t) q->rate.add(t, queueWork(*q), 8);
+  }
+  if (!end.empty())
+    queueCloseLocked(*q, end == "cancelled" ? QueueInfo::CANCELLED : end == "failed" ? QueueInfo::FAILED : QueueInfo::FINISHED, t);
+  return q;
+}
+void queueReport(const std::string& report, const std::string& end) {
+  std::lock_guard<std::mutex> lk(statMu);
+  const double t = nowSec();
+  queueTickLocked(t);
+  queueReportLocked(report, end, t);
+}
+void queueTag(const TransferRef& x, const std::string& report) {
+  if (!x || report.empty()) return;
+  std::lock_guard<std::mutex> lk(statMu);
+  const double t = nowSec();
+  queueTickLocked(t);  // (first: the report's total includes what has just arrived)
+  ClientQueue* q = queueReportLocked(report, "", t);
+  if (!q || x->queue == q->uid) return;
+  // (A file sent again at once keeps its row: only what comes now counts here.)
+  if (x->queue) x->queueSeen = x->bytes;
+  x->queue = q->uid;
+}
+static void queueCancelLocked() {
+  const double t = nowSec();
+  queueTickLocked(t);
+  for (auto& q : queues) {
+    if (!q.uid) continue;
+    if (q.known()) { memcpy(cancelledQueues[cancelledAt], q.id, sizeof q.id); cancelledAt = (cancelledAt + 1) % 8; }
+    queueCloseLocked(q, QueueInfo::CANCELLED, t);
+  }
+}
+QueueInfo queueInfo() noexcept {
+  std::lock_guard<std::mutex> lk(statMu);
+  const double t = nowSec();
+  queueTickLocked(t);
+  QueueInfo i = session.info;
+  if (i.state == QueueInfo::NONE) return i;
+  if (i.state != QueueInfo::RUNNING) { i.endedAgo = t - session.ended; return i; }
+  i.seconds = t - session.started;
+  i.speed = session.speed.get();
+  i.receiving = t - session.lastUp < 3; i.sending = t - session.lastDown < 3;
+  i.filesLeft = 0;
+  bool known = true, sure = true;
+  double eta = 0;
+  for (auto& q : queues) {
+    if (!q.uid) continue;
+    i.done += q.known() ? std::min(q.done, q.total) : q.done;
+    i.filesFailed += q.failed;
+    i.filesDone += std::max(0, q.files - q.left - q.failed);
+    if (!q.known()) { known = false; continue; }
+    i.total += q.total; i.files += q.files; i.filesLeft += q.left;
+    if (q.waiting) sure = false;  // paused until its user answers: no estimate
+    const double e = q.rate.eta((double)std::max<int64_t>(0, q.total - q.done) + FILE_COST * q.left);
+    if (e < 0) sure = false;
+    eta = std::max(eta, e);  // they run side by side: over when the slowest is
+  }
+  if (!known) { i.total = -1; i.files = i.filesLeft = -1; }
+  i.eta = known && sure ? eta : -1;
+  return i;
+}
+
 TransferRef transferAttach(const std::string& path, bool upload, int64_t total, const char* via) {
   std::lock_guard<std::mutex> lk(statMu);
   double t = nowSec();
@@ -134,7 +363,7 @@ TransferRef transferAttach(const std::string& path, bool upload, int64_t total, 
       return x;
     }
   }
-  if (transfers.size() > 2 * MAX_FINISHED) forgetFinishedLocked(t);
+  if (transfers.size() > 2 * MAX_FINISHED) { queueTickLocked(t); forgetFinishedLocked(t); }
   static uint64_t nextId = 0;
   auto x = std::make_shared<Transfer>();
   x->id = ++nextId;
@@ -151,6 +380,7 @@ void transferDetach(const TransferRef& x) {
 std::vector<TransferRef> transfersActive(double keepSec) {
   std::lock_guard<std::mutex> lk(statMu);
   double t = nowSec();
+  queueTickLocked(t);  // before any of them is dropped
   std::vector<TransferRef> out, keep;
   for (auto& x : transfers) {
     // Cancelled transfers stay listed longer so the cancel is seen.
@@ -201,6 +431,7 @@ void cancelAll(const char* by) {
   std::vector<TransferRef> partial;
   {
     std::lock_guard<std::mutex> lk(statMu);
+    queueCancelLocked();
     for (auto& x : transfers) {
       if (x->conns <= 0 && nowSec() - x->lastActive > 2.0) continue;
       x->cancelled = true;
@@ -329,10 +560,15 @@ static int g_bufCap = 1 << 30;                      // the most there may be (th
 Buf::Buf() { g_bufLive++; }
 Buf::~Buf() { g_bufLive--; }
 int bufLive() { return g_bufLive; }
+#ifdef SW2_ZSTD
+static const size_t BUF_SIZE = CHUNK + 4096;  // room to compress and unpack in place (ZPack::fill, zstdWrite)
+#else
+static const size_t BUF_SIZE = CHUNK;
+#endif
 static std::shared_ptr<Buf> newBuf() {
   try {
     auto b = std::make_shared<Buf>();
-    b->data.resize(CHUNK);
+    b->data.resize(BUF_SIZE);
     return b;
   } catch (const std::bad_alloc&) { return nullptr; }
 }
@@ -379,6 +615,26 @@ static void giveBuf(std::shared_ptr<Buf> b) {
   if (bufPool.size() < SW2_POOL_MAX) bufPool.push_back(b);
 #endif
 }
+char* CardBuf::get(size_t& size) {
+#ifdef SW2_PLUGIN
+  if (!lent_) {
+    std::lock_guard<std::mutex> lk(poolMu);
+    if (spareLocked() > (int)bufWaiters.size() && !bufPool.empty()) { lent_ = bufPool.back(); bufPool.pop_back(); }
+  }
+  if (lent_) { size = CHUNK; return lent_->data.data(); }
+#endif
+  for (size_t n = SW2_COPY_BUF; !own_ && n >= 4096; n /= 2) {
+    own_.reset(new (std::nothrow) char[n]);
+    ownSize_ = n;
+  }
+  if (!own_) throw std::bad_alloc();
+  size = ownSize_;
+  return own_.get();
+}
+void CardBuf::done() {
+  if (lent_) giveBuf(lent_);
+  lent_ = nullptr;
+}
 #ifdef SW2_PLUGIN
 // SW2_POOL_MAX buffers, leaving RESERVE of the heap for everything else
 // (thread stacks, requests, folder listings); fewer if the heap is short.
@@ -392,6 +648,9 @@ static void bufPreallocate() {
   while (keep && g_bufLive < want) { auto b = newBuf(); if (!b) break; bufPool.push_back(b); }
   free(keep);
   g_bufCap = std::max(1, (int)g_bufLive);
+#ifdef SW2_ZSTD
+  zstdStart();  // now, while the heap is still in one piece
+#endif
   logf("buffers: %d of %d (%d KB each), %s", (int)g_bufLive, want, CHUNK >> 10, memoryReport().c_str());
 }
 #endif
@@ -428,6 +687,120 @@ std::string memoryReport() try {
 } catch (const std::bad_alloc&) { return "heap full"; }  // (short: no allocation)
 
 static void submitWrite(const std::shared_ptr<Buf>& b, const vfs::FileRef& f);
+#ifdef SW2_ZSTD
+#define ZSTD_STATIC_LINKING_ONLY  // (a workspace of our own, the margin for unpacking in place)
+#include "../third_party/zstd/zstd.h"
+ZStats g_zstats;
+static int64_t nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// One decoder for all uploads: it unpacks several times faster than the SD card
+// writes, so the SD card threads take turns.
+static std::mutex zdMu;
+static ZSTD_DCtx* zDecoder = nullptr;
+void zstdStart() {
+  std::lock_guard<std::mutex> lk(zdMu);
+  if (!zDecoder) zDecoder = ZSTD_createDCtx();
+}
+static bool timedWrite(vfs::File* f, int64_t off, const char* p, size_t n) {
+  const int64_t t = nowNs();
+  const bool ok = vfs::write(f, off, p, n);
+  g_zstats.writeNs += nowNs() - t; g_zstats.writeBytes += n;
+  return ok;
+}
+// Unpacks one block and writes it. 0, -1 (write failed) or -2 (bad data).
+static int64_t zstdWrite(Buf& b, vfs::File* f) {
+  g_zstats.blocks++; g_zstats.wireBytes += b.zstored + 8; g_zstats.rawBytes += b.zraw;
+  if (b.zplain) { g_zstats.plainBlocks++; return timedWrite(f, b.fileOff, b.data.data() + b.data.size() - b.zstored, b.len) ? 0 : -1; }
+  // The compressed block is at the buffer's end and is unpacked to its start.
+  // The margin is the room that must be left between the two; it depends on
+  // what the block says about itself, so it is checked for every one.
+  const char* src = b.data.data() + b.data.size() - b.zstored;
+  const size_t margin = ZSTD_decompressionMargin(src, b.zstored);
+  if (ZSTD_isError(margin) || b.zraw + margin > b.data.size()) return -2;
+  {
+    std::lock_guard<std::mutex> lk(zdMu);
+    if (!zDecoder && !(zDecoder = ZSTD_createDCtx())) throw std::bad_alloc();
+    const int64_t t = nowNs();
+    const size_t got = ZSTD_decompressDCtx(zDecoder, b.data.data(), b.zraw, src, b.zstored);
+    g_zstats.decodeNs += nowNs() - t;
+    if (ZSTD_isError(got) || got != b.zraw) return -2;
+  }
+  return timedWrite(f, b.fileOff, b.data.data(), b.zraw) ? 0 : -1;
+}
+
+// Downloads. Everything the encoder needs is in one transfer buffer: a block's
+// output first, then zstd's own workspace. The app has one for each download;
+// the plugin one for all of them, held only while there are any.
+static const size_t ZOUT = 256u << 10;   // a block of a download, before compression
+static const size_t ZROOM = 4096;        // see BUF_SIZE
+struct ZPack {
+  std::shared_ptr<Buf> buf;
+  ZSTD_CCtx* ctx = nullptr;  // inside buf
+  std::mutex mu;
+  ~ZPack() { if (buf) giveBuf(buf); }
+  // Reads b's part of the file and leaves it compressed in b, as one piece of
+  // an HTTP chunked body. The result: its length, or -1 (read failed).
+  int64_t fill(Buf& b, vfs::File* f, size_t n, bool last);
+};
+std::shared_ptr<ZPack> zstdPacker() try {
+  auto make = []() -> std::shared_ptr<ZPack> {
+    auto z = std::make_shared<ZPack>();
+    {
+      std::lock_guard<std::mutex> lk(poolMu);
+      if (spareLocked() <= (int)bufWaiters.size() + 1) return nullptr;  // (one must be left to send with)
+      if (!bufPool.empty()) { z->buf = bufPool.back(); bufPool.pop_back(); }
+      else z->buf = newBuf();
+    }
+    if (!z->buf) return nullptr;
+    z->ctx = ZSTD_initStaticCCtx(z->buf->data.data() + ZOUT, z->buf->data.size() - ZOUT);
+    if (!z->ctx || ZSTD_isError(ZSTD_CCtx_setParameter(z->ctx, ZSTD_c_compressionLevel, 1))) return nullptr;
+    return z;
+  };
+#ifdef SW2_PLUGIN
+  static std::mutex mu;
+  static std::weak_ptr<ZPack> shared;
+  std::lock_guard<std::mutex> lk(mu);
+  auto z = shared.lock();
+  if (!z) shared = z = make();
+  return z;
+#else
+  return make();
+#endif
+} catch (const std::bad_alloc&) { return nullptr; }
+int64_t ZPack::fill(Buf& b, vfs::File* f, size_t n, bool last) {
+  // The file's data goes in ZROOM after the start and is replaced from the
+  // start on: a block never takes more than 8 bytes over what it held, so what
+  // is written stays behind what is still to be read.
+  char* const base = b.data.data();
+  int64_t t = nowNs();
+  if (vfs::read(f, b.fileOff, base + ZROOM, n) != (int64_t)n) return -1;
+  g_zstats.readNs += nowNs() - t;
+  enum { HEAD = 10 };  // "xxxxxxxx\r\n", the piece's length
+  char* out = base + HEAD;
+  auto put32 = [&out](uint32_t v) { for (int i = 0; i < 4; i++) *out++ = (char)(v >> 8 * i); };
+  for (size_t at = 0; at < n;) {
+    const size_t k = std::min(ZOUT, n - at);
+    const char* src = base + ZROOM + at;
+    std::lock_guard<std::mutex> lk(mu);
+    t = nowNs();
+    // (room for less than the block: one that doesn't get at least 3% smaller is sent as it is)
+    const size_t z = ZSTD_compress2(ctx, buf->data.data(), k - k / 32, src, k);
+    g_zstats.encodeNs += nowNs() - t;
+    const bool plain = ZSTD_isError(z) || z == 0;
+    put32(plain ? (uint32_t)k | 0x80000000u : (uint32_t)z); put32((uint32_t)k);
+    if (plain) memmove(out, src, k); else memcpy(out, buf->data.data(), z);
+    out += plain ? k : z;
+    g_zstats.outBlocks++; g_zstats.outPlainBlocks += plain; g_zstats.outRawBytes += k; g_zstats.outWireBytes += (plain ? k : z) + 8;
+    at += k;
+  }
+  char head[HEAD + 1];
+  snprintf(head, sizeof head, "%08x\r\n", (unsigned)(out - base - HEAD));
+  memcpy(base, head, HEAD);
+  const char* tail = last ? "\r\n0\r\n\r\n" : "\r\n";
+  const size_t tl = strlen(tail);
+  memcpy(out, tail, tl);
+  return out + tl - base;
+}
+#endif
 void Pump::stopWaiting() {
   if (!waiting) return;
   std::lock_guard<std::mutex> lk(poolMu);
@@ -467,6 +840,12 @@ void Pump::drop(bool front) {  // q's first or last buffer, given back
 // Nothing moved for a second and others wait for a buffer: let them have ours.
 void Pump::yieldStalled() {
   if (q.empty() || nowSec() - lastGo < 1.0 || !othersWait(this)) return;
+#ifdef SW2_ZSTD
+  if (mode == RECV_FILE && zstd) {  // part of a block can't be written: only a buffer with nothing in it can go
+    if (q.back()->state == Buf::FILLING && !q.back()->zstored && !zhave) drop(false);
+    return;
+  }
+#endif
   if (mode == RECV_FILE) {
     // What has come so far is written now (it may be less than a full buffer).
     if (q.back()->state != Buf::FILLING) return;
@@ -478,7 +857,13 @@ void Pump::yieldStalled() {
     const bool keep = q.front()->posted;
     while (q.size() > (keep ? 1u : 0u)) {
       auto& b = q.back();
+#ifdef SW2_ZSTD
+      // (compressed: it is made again, the same, and goes on where it was)
+      const int64_t at = b->fileOff + (zpack ? 0 : (int64_t)b->pos);
+      if (zpack && &b == &q.front()) zskip = (uint32_t)b->pos;
+#else
       const int64_t at = b->fileOff + (int64_t)b->pos;
+#endif
       remaining += nextOff - at; nextOff = at;
       srcEnd = false;
       drop(false);
@@ -497,6 +882,9 @@ void Pump::reset() {
   file.reset(); zip.reset();
   mem.clear(); memPos = 0;
   mode = NONE; nextOff = 0; remaining = -1; srcEnd = false; failed = false; error.clear(); moved = 0;
+#ifdef SW2_ZSTD
+  zstd = false; zhave = 0; zrawLeft = 0; zpack.reset(); zskip = 0;
+#endif
 }
 void Pump::sendMem(std::string s) { reset(); mode = SEND_MEM; mem = std::move(s); srcEnd = true; }
 void Pump::sendGen(Gen g) { reset(); mode = SEND_GEN; gen = std::make_shared<Gen>(std::move(g)); tick(); }
@@ -524,6 +912,25 @@ void Pump::recvFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st, co
 // The start of an upload that came with its request. If no buffer is free, it
 // waits in mem (nothing more is read) and each tick tries again.
 void Pump::takePre() {
+#ifdef SW2_ZSTD
+  if (zstd) {
+    while (memPos < mem.size() && !failed) {
+      std::shared_ptr<Buf> b;
+      if (!q.empty() && q.back()->state == Buf::FILLING) b = q.back();
+      else {
+        if (q.size() >= NBUF || !(b = take())) return;
+        b->state = Buf::FILLING; b->len = 0; b->zstored = 0; q.push_back(b);
+      }
+      char* dst;
+      const size_t n = std::min(zWant(b, dst), mem.size() - memPos);
+      memcpy(dst, mem.data() + memPos, n);
+      memPos += n;
+      zGot(b, n);
+    }
+    std::string().swap(mem); memPos = 0;
+    return;
+  }
+#endif
   auto b = take();
   if (!b) return;
   size_t n = mem.size();
@@ -538,10 +945,70 @@ void Pump::takePre() {
   if (remaining == 0) srcEnd = true;
 }
 
+#ifdef SW2_ZSTD
+void Pump::recvZstd(vfs::FileRef f, int64_t off, int64_t wireLen, int64_t rawLen, TransferRef st, const char* pre, size_t preLen) {
+  reset(); mode = RECV_FILE; zstd = true; file = f; stat = st; nextOff = off; remaining = wireLen; zrawLeft = rawLen;
+  srcEnd = wireLen == 0;
+  if (srcEnd && rawLen) { failed = true; error = "bad compressed data"; }
+  if (preLen && !srcEnd) { mem.assign(pre, (size_t)std::min<int64_t>(preLen, remaining)); takePre(); }
+  tick();
+}
+// Where the next bytes go: the block's header first, then its data.
+size_t Pump::zWant(const std::shared_ptr<Buf>& b, char*& dst) {
+  if (!b->zstored) { dst = (char*)zhdr + zhave; return sizeof zhdr - zhave; }
+  dst = b->data.data() + b->data.size() - b->zstored + b->len;
+  return b->zstored - b->len;
+}
+void Pump::zGot(const std::shared_ptr<Buf>& b, size_t n) {
+  moved += n; remaining -= n;
+  lastGo = nowSec();
+  if (stat) stat->lastActive = lastGo;
+  if (!b->zstored) {
+    zhave += n;
+    if (zhave == sizeof zhdr) {
+      auto u32 = [](const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
+      const uint32_t s = u32(zhdr), len = s & 0x7fffffffu, raw = u32(zhdr + 4);
+      const bool plain = s >> 31;
+      if (!len || len > CHUNK || !raw || raw > ZBLOCK || len > remaining || raw > zrawLeft || (plain && len != raw)) {
+        failed = true; error = "bad compressed data";
+      } else {
+        b->zstored = len; b->zraw = raw; b->zplain = plain;
+        b->fileOff = nextOff; nextOff += raw; zrawLeft -= raw;
+      }
+    }
+  } else {
+    b->len += n;
+    if (b->len == b->zstored) {
+      // Counted as what it becomes, so that progress and speed are the file's.
+      if (stat) stat->bytes += b->zraw;
+      g_bytesUp += b->zraw;
+      zhave = 0;
+      b->state = Buf::DISK;
+      std::shared_ptr<Buf> bb = b; vfs::FileRef ff = file;
+      b->result = -3;  // (kept if the job runs out of memory)
+      b->job = diskSubmit([bb, ff] { bb->result = zstdWrite(*bb, ff.get()); });
+    }
+  }
+  if (remaining == 0) {
+    srcEnd = true;
+    if (!failed && (zrawLeft || zhave)) { failed = true; error = "bad compressed data"; }
+  }
+}
+void Pump::sendZstd(std::shared_ptr<ZPack> z, vfs::FileRef f, int64_t off, int64_t len, TransferRef st) {
+  reset(); mode = SEND_FILE; zpack = std::move(z); file = f; stat = st; nextOff = off;
+  remaining = len; srcEnd = len == 0;
+  tick();
+}
+#endif
+
 static void submitWrite(const std::shared_ptr<Buf>& b, const vfs::FileRef& f) {
   b->state = Buf::DISK;
   std::shared_ptr<Buf> bb = b; vfs::FileRef ff = f;
+#ifdef SW2_ZSTD
+  b->job = diskSubmit([bb, ff] { bb->result = timedWrite(ff.get(), bb->fileOff, bb->data.data(), bb->len) ? 0 : -1; });
+#else
   b->job = diskSubmit([bb, ff] { bb->result = vfs::write(ff.get(), bb->fileOff, bb->data.data(), bb->len) ? 0 : -1; });
+#endif
 }
 
 void Pump::tick() {
@@ -550,8 +1017,14 @@ void Pump::tick() {
       if (b->state == Buf::DISK && b->job->done.load(std::memory_order_acquire)) {
         if (b->result < 0) { failed = true; error = "read failed"; }
         else {
-          if ((int64_t)b->result < (int64_t)b->len) srcEnd = true;  // file shorter than expected
-          b->len = (size_t)b->result; b->pos = 0; b->state = Buf::FULL; lastGo = nowSec();
+#ifdef SW2_ZSTD
+          if (zpack) {
+            b->pos = b->zskip;
+            if (b->result < (int64_t)b->zskip) { failed = true; error = "the file changed"; b->pos = (size_t)b->result; }
+          } else
+#endif
+          { if ((int64_t)b->result < (int64_t)b->len) srcEnd = true; b->pos = 0; }  // file shorter than expected
+          b->len = (size_t)b->result; b->state = Buf::FULL; lastGo = nowSec();
         }
       }
     }
@@ -562,6 +1035,14 @@ void Pump::tick() {
       size_t n = (size_t)std::min<int64_t>(CHUNK, remaining);
       b->fileOff = nextOff; b->len = n; b->state = Buf::DISK;
       std::shared_ptr<Buf> bb = b; vfs::FileRef ff = file;
+#ifdef SW2_ZSTD
+      if (zpack) {
+        b->zraw = (uint32_t)n; b->zskip = zskip; zskip = 0; b->result = -1;  // (kept if the job runs out of memory)
+        const bool last = (int64_t)n == remaining;
+        auto z = zpack;
+        b->job = diskSubmit([bb, ff, z, last] { bb->result = z->fill(*bb, ff.get(), bb->zraw, last); });
+      } else
+#endif
       b->job = diskSubmit([bb, ff] { bb->result = vfs::read(ff.get(), bb->fileOff, bb->data.data(), bb->len); });
       q.push_back(b);
       nextOff += n; remaining -= n;
@@ -599,19 +1080,40 @@ void Pump::tick() {
       zip->post(q.front()->fileOff, q.front()->data.data(), q.front()->len, q.front()->crcs); q.front()->posted = true;
     }
   } else if (mode == RECV_FILE) {
-    if (!mem.empty()) { takePre(); if (!mem.empty()) return; }
+    if (!mem.empty()) {
+      takePre();
+#ifdef SW2_ZSTD
+      if (!mem.empty() && !zstd) return;  // (several small blocks may have come at once: the finished ones must go first)
+#else
+      if (!mem.empty()) return;
+#endif
+    }
     // A filling buffer becomes a write when full or when the source ended.
+#ifdef SW2_ZSTD
+    if (zstd) {  // (its blocks go to the card as each is complete: zGot)
+    } else
+#endif
     if (!q.empty() && q.back()->state == Buf::FILLING && (q.back()->len == CHUNK || srcEnd)) {
       if (q.back()->len) submitWrite(q.back(), file);
       else { drop(false); }
     }
     while (!q.empty() && q.front()->state == Buf::DISK && q.front()->job->done.load(std::memory_order_acquire)) {
+#ifdef SW2_ZSTD
+      if (q.front()->result < -1) { failed = true; error = q.front()->result == -2 ? "bad compressed data" : "out of memory"; }
+      else
+#endif
       if (q.front()->result < 0) { failed = true; error = "write failed (card full?)"; }
       drop(true);
     }
     // Its turn for a buffer has come (it asked when there was data to read).
     if (waiting && !srcEnd && !failed) {
-      if (auto b = take()) { b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0; q.push_back(b); }
+      if (auto b = take()) {
+        b->state = Buf::FILLING; b->fileOff = nextOff; b->len = 0;
+#ifdef SW2_ZSTD
+        b->zstored = 0;
+#endif
+        q.push_back(b);
+      }
     }
   } else if (mode == SEND_GEN) {
     if (genJob && genJob->done.load(std::memory_order_acquire)) {
@@ -645,6 +1147,26 @@ short Pump::events() const {
 void Pump::onReadable(int fd) {
   if (stat) boost(fd);
   if (mode != RECV_FILE || srcEnd || failed || waiting || !mem.empty()) return;
+#ifdef SW2_ZSTD
+  if (zstd) {
+    for (int round = 0; round < 16 && !srcEnd && !failed; round++) {
+      std::shared_ptr<Buf> b;
+      if (!q.empty() && q.back()->state == Buf::FILLING) b = q.back();
+      else {
+        if (q.size() >= NBUF || !(b = take())) return;
+        b->state = Buf::FILLING; b->len = 0; b->zstored = 0; q.push_back(b);
+      }
+      char* dst;
+      const size_t cap = zWant(b, dst);  // (never past the request's end once the header is in)
+      ssize_t n = recv(fd, dst, (size_t)std::min<int64_t>(cap, remaining), 0);
+      if (n > 0) { zGot(b, (size_t)n); if ((size_t)n < cap) return; continue; }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+      failed = true;
+      error = n == 0 ? std::string("connection closed early") : std::string("receive: ") + strerror(errno);
+    }
+    return;
+  }
+#endif
   for (int round = 0; round < 8; round++) {
     std::shared_ptr<Buf> b;
     if (!q.empty() && q.back()->state == Buf::FILLING) b = q.back();
@@ -701,9 +1223,14 @@ void Pump::onWritable(int fd) {
     if (b->pos < b->len) {
       ssize_t n = send(fd, b->data.data() + b->pos, b->len - b->pos, 0);
       if (n > 0) {
-        b->pos += n; moved += n; g_bytesDown += n;
+        int64_t counts = n;
+#ifdef SW2_ZSTD
+        // Counted as what it stands for, so that progress and speed are the file's.
+        if (zpack) counts = (int64_t)b->zraw * (int64_t)(b->pos + n) / (int64_t)b->len - (int64_t)b->zraw * (int64_t)b->pos / (int64_t)b->len;
+#endif
+        b->pos += n; moved += n; g_bytesDown += counts;
         lastGo = nowSec();
-        if (stat) { stat->bytes += n; stat->lastActive = lastGo; }
+        if (stat) { stat->bytes += counts; stat->lastActive = lastGo; }
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         return;
       } else { failed = true; error = "connection lost"; return; }

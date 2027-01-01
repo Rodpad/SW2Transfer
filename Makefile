@@ -11,7 +11,14 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	SW2Transfer
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	2.3.0
+APP_VERSION	:=	2.4.0
+# make TEST=2: test build 2 of the next version. The homebrew menu shows
+# "SW2Transfer TEST 2", the app and the plugin "2.4.0-test2" (which the update
+# check treats as 2.4.0). Raise it for every build that goes on a Switch.
+ifneq ($(strip $(TEST)),)
+  APP_TITLE	:=	SW2Transfer TEST $(TEST)
+  APP_VERSION	:=	$(APP_VERSION)-test$(TEST)
+endif
 
 TARGET		:=	sw2transfer
 BUILD		:=	build
@@ -28,6 +35,21 @@ CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DNDEBUG -DAPP_VERSION=\"$(APP_VERSION)\" -I$(
 # card views (off: they locked up the console, see source/sysfs.cpp).
 ifeq ($(SYSTEM_SOURCES),1)
 CFLAGS	+=	-DSW2_SYSTEM_SOURCES
+endif
+# make ZSTD_TEST=1: sw2transfer-zstd.nro, a test app that sits beside the
+# released one and takes uploads compressed with zstd. No plugin inside.
+# The app takes and sends zstd transfers, as the plugin does (make ZSTD=0: without).
+ZSTD	?=	1
+ifeq ($(ZSTD_TEST),1)
+TARGET		:=	sw2transfer-zstd
+APP_TITLE	:=	SW2Transfer zstd test
+BUILD		:=	build-zstd
+CFLAGS		+=	-DSW2_ZSTD_TEST
+ZSTD		:=	1
+endif
+ifeq ($(ZSTD),1)
+SOURCES		+=	third_party/zstd
+CFLAGS		+=	-DSW2_ZSTD
 endif
 CXXFLAGS	:= $(CFLAGS) -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
@@ -58,11 +80,15 @@ $(BUILD):
 	@# Build stamp (git commit, "+" when there are uncommitted changes), rewritten only when it changes.
 	@printf '#define BUILD_ID "%s"\n' "$$(git rev-parse --short HEAD 2>/dev/null)$$(git diff --quiet HEAD 2>/dev/null || echo +)" > source/buildid.h.new
 	@cmp -s source/buildid.h.new source/buildid.h && rm source/buildid.h.new || mv source/buildid.h.new source/buildid.h
+ifneq ($(ZSTD_TEST),1)
 	@# The background plugin (its wrapper and its core) is built too and travels inside the app, which installs it.
 	@PATH="$(DEVKITPRO)/devkitA64/bin:$(DEVKITPRO)/tools/bin:$$PATH" $(MAKE) --no-print-directory -f Makefile.plugin
 	@mkdir -p $(ROMFS)/plugin
 	@cmp -s sw2transfer-plugin.nso $(ROMFS)/plugin/sw2transfer.nso || (cp sw2transfer-plugin.nso $(ROMFS)/plugin/sw2transfer.nso && rm -f $(TARGET).nro)
 	@cmp -s sw2transfer-core.nro $(ROMFS)/plugin/sw2transfer-core.nro || (cp sw2transfer-core.nro $(ROMFS)/plugin/sw2transfer-core.nro && rm -f $(TARGET).nro)
+else
+	@[ ! -d $(ROMFS)/plugin ] || { echo "ZSTD_TEST: build in a clean checkout ($(ROMFS)/plugin would go into the test app)"; exit 1; }
+endif
 	@[ ! -f $(TARGET).nro ] || [ -z "$$(find $(ROMFS) -type f -newer $(TARGET).nro)" ] || rm -f $(TARGET).nro
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 clean:
@@ -70,6 +96,7 @@ clean:
 	@$(MAKE) --no-print-directory -f Makefile.plugin clean
 else
 DEPENDS	:=	$(OFILES:.o=.d)
+zstd.o: CFLAGS += -O3 -w
 all	:	$(OUTPUT).nro
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
 $(OUTPUT).elf	:	$(OFILES)

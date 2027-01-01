@@ -154,7 +154,7 @@ struct FtpConn : Conn {
     } else if (dataStarted) {
       pump.tick();
       if (pump.failed) {
-        logf("FTP %s %s: %s", pump.mode == Pump::RECV_FILE ? "receiving" : "sending", dataPath.c_str(), pump.error.c_str());
+        logf("ERROR: FTP %s %s: %s", pump.mode == Pump::RECV_FILE ? "receiving" : "sending", dataPath.c_str(), pump.error.c_str());
         reply(pump.mode == Pump::SEND_FILE || pump.mode == Pump::SEND_GEN ? 426 : 451, "Transfer aborted: " + pump.error);
         closeData();
       } else if (pump.finished()) {
@@ -219,6 +219,10 @@ struct FtpConn : Conn {
     port = ntohs(b.sin_port);
     return l;
   }
+
+  // A new name Switch 2 can't store properly (vfs.h) is refused: FTP can't ask what to do.
+  static bool nameOk(const std::string& p, bool isNew) { return !isNew || !vfs::needsPlainName(vfs::baseName(p)); }
+  static constexpr const char* NAME_REFUSED = "This name has characters or symbols the Switch 2 can't read, such as curly quotes, long dashes or accents. Rename the file and try again, or upload it with the SW2Transfer web page or sw2xfer.py, which can rename it for you";
 
   void listing(const std::string& arg, int style) {  // 0 LIST, 1 NLST, 2 MLSD
     std::string a = arg;
@@ -328,6 +332,7 @@ struct FtpConn : Conn {
     }
     if (cmd == "MKD" || cmd == "XMKD") {
       std::string p = vfs::resolve(cwd, arg), err;
+      if (!nameOk(p, vfs::stat(p) == vfs::NONE)) { reply(550, NAME_REFUSED); return; }
       if (!vfs::mkdir(p, err)) { reply(550, "Cannot create directory: " + err); return; }
       logf("FTP mkdir %s", p.c_str());
       reply(257, "\"" + p + "\" created"); return;
@@ -352,6 +357,7 @@ struct FtpConn : Conn {
     if (cmd == "RNTO") {
       if (renameFrom.empty()) { reply(503, "RNFR first"); return; }
       std::string to = vfs::resolve(cwd, arg), err;
+      if (!nameOk(to, true)) { renameFrom.clear(); reply(553, NAME_REFUSED); return; }
       bool ok = vfs::rename(renameFrom, to, err);
       if (ok) logf("FTP rename %s -> %s", renameFrom.c_str(), to.c_str());
       renameFrom.clear();
@@ -387,6 +393,7 @@ struct FtpConn : Conn {
       std::string p = vfs::resolve(cwd, arg), err;
       int64_t off = rest; rest = 0;
       bool append = cmd == "APPE";
+      if (!nameOk(p, vfs::stat(p) == vfs::NONE)) { reply(553, NAME_REFUSED); return; }
       if (vfs::stat(vfs::parentOf(p)) != vfs::DIR_) { reply(553, "No such directory"); return; }
       // STOR replaces the file, unless other connections are writing parts of
       // it right now; STOR after REST writes at the offset (parts).

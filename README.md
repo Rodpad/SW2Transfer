@@ -41,7 +41,7 @@ connections at every size from 256 KB to 64 MB.
 Copy `sw2transfer.nro` to `sdmc:/switch/sw2transfer/` and launch it
 from hbmenu (or install it from BrewStore). The screen shows the web and FTP
 addresses, whether a password is set, an upload example for the terminal and
-where to get `sw2xfer.py`, live speed, every file in flight (and whether it
+where to get `sw2xfer.py`, live speed, how long each file and the whole queue will still take, every file in flight (and whether it
 came by web page, command line or FTP) and a log. The screen and the logs
 name transfers from the Switch's side: Receiving for files coming to it
 (uploads on the web page), Sending for files going to your computer
@@ -121,7 +121,17 @@ and transfers keep working while a game is running.
   files are kept by the web page or `sw2xfer.py`, and folders of any length are
   listed in pieces, so neither is limited by its memory. Only a zip built by
   the Switch is, to about 10,000 files.
-- Its log is `/switch/sw2transfer/plugin-log.txt` (readable once it stops),
+- **Popups** show each transfer while the app is closed: total speed, how much
+  of the queue is done, files left and time left, then whether it finished,
+  failed or was cancelled. Anything that takes less than about 2 seconds gets
+  none, unless it fails or is cancelled. The popup stays until the transfer ends; in handheld mode, touch it to
+  close it. It leaves the screen for a moment when you take a screenshot (the
+  console can't take one with a popup up) or press HOME. While one is up, the
+  plugin uses about 25 MB. An empty file
+  `/switch/sw2transfer/plugin-no-popups` turns popups off from the next
+  transfer. If the console ever goes down with the first popup on the screen,
+  they stay off until you delete `/switch/sw2transfer/popups-guard`.
+- Its log is `/switch/sw2transfer/plugin-log.txt` (readable at any time),
   and the previous run's is kept as `plugin-log-previous.txt`, so it can still
   be read after a restart (the app keeps `log-previous.txt` the same way).
   kaiHEN reports whether it started in `/kaihen/plugin-status.txt`.
@@ -244,7 +254,15 @@ python3 sw2xfer.py --host <switch-ip> upload MyFolder /roms --overwrite-existing
 python3 sw2xfer.py --host <switch-ip> cancel
 python3 sw2xfer.py --host <switch-ip> logout     # forget the saved password sign-in
 python3 sw2xfer.py --host <switch-ip> bench /path/test.bin --levels 1,4,8
+python3 sw2xfer.py --host <switch-ip> upload Backups /backups --zstd 1   # compressed on the way
 ```
+
+`--zstd 1` compresses uploads and downloads on the way; the files themselves
+arrive unchanged. It needs Python 3.14, or the `zstandard` package on an older
+one. Files that compress well go faster: over a cable, a 5 GB archive that
+shrinks to 28% uploaded at 125 MB/s instead of 88. Games and videos are usually
+compressed already, so they don't gain. A block that doesn't get smaller is sent as it is. The web
+page and FTP don't compress.
 
 ## File management
 
@@ -285,6 +303,34 @@ On the web page:
 - Copies run on the Switch in the background, with progress under Transfers;
   a copy into the same folder is named "name copy". Moves are instant and
   never replace an existing item, and a folder cannot go inside itself.
+
+### File names with curly quotes, long dashes or accents
+
+The Switch 2 can't read some characters or symbols in file names, such as curly quotes (`’`),
+long dashes (`—`) or accents (`é`). It still saves the file, but with a garbled
+name (`Link’s Awakening` shows up as `Link窶冱 Awakening` on a computer), and
+you won't see it on your Switch. Some of these names can't be saved at all.
+This is a limit of the console.
+
+So when you upload files like that, or type a name like that for a new folder
+or a rename, the web page and `sw2xfer.py` ask once about all of them, before
+anything is sent:
+
+- **Automatically rename all** gives each a plain name (`Canción` becomes
+  `Cancion`, `Link’s` becomes `Link's`; characters with no plain form become `_`).
+- **More options…** goes through them one at a time. For each you can rename
+  it to a name you type (the plain name is filled in), not upload it, or upload
+  it with its current name (you won't see it on your Switch 2, and you'll need
+  to put the SD card in a computer to remove it).
+- **Cancel transfer queue** sends none of them, and stops the web page's other
+  uploads too.
+
+While the question is open, no new upload starts: files already being sent
+finish, and the rest wait for your answer. Files you add meanwhile join the
+question.
+For scripts, `sw2xfer.py --names plain|keep|skip` answers for every file. FTP
+can't ask, so it refuses these names: rename them first, or use the web page
+or `sw2xfer.py`.
 
 Command line:
 
@@ -372,5 +418,9 @@ git clone --branch 1.0.0 https://github.com/ouncebrew/kaihen
 make -C kaihen/libkaihen
 make KAIHEN="$PWD/kaihen/libkaihen"              # in the SW2Transfer folder
 ```
+
+Popups use [sw2-notify-lib](https://github.com/ItsNerisma/sw2-notify-lib) by
+ItsNerisma, and compressed transfers use [zstd](https://github.com/facebook/zstd).
+Both are in `third_party/`.
 
 Licences for the bundled fonts and libraries are in `romfs/licenses/`.
