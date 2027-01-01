@@ -254,15 +254,18 @@ python3 sw2xfer.py --host <switch-ip> upload MyFolder /roms --overwrite-existing
 python3 sw2xfer.py --host <switch-ip> cancel
 python3 sw2xfer.py --host <switch-ip> logout     # forget the saved password sign-in
 python3 sw2xfer.py --host <switch-ip> bench /path/test.bin --levels 1,4,8
-python3 sw2xfer.py --host <switch-ip> upload Backups /backups --zstd 1   # compressed on the way
+python3 sw2xfer.py --host <switch-ip> upload Backups /backups --no-zstd   # not compressed on the way
 ```
 
-`--zstd 1` compresses uploads and downloads on the way; the files themselves
-arrive unchanged. It needs Python 3.14, or the `zstandard` package on an older
-one. Files that compress well go faster: over a cable, a 5 GB archive that
-shrinks to 28% uploaded at 125 MB/s instead of 88. Games and videos are usually
-compressed already, so they don't gain. A block that doesn't get smaller is sent as it is. The web
-page and FTP don't compress.
+Uploads and downloads are compressed on the way (zstd); the files themselves
+arrive unchanged. `sw2xfer.py` does this when it runs on Python 3.14, or on an
+older one with the `zstandard` package, and sends files as they are otherwise.
+`--no-zstd` turns it off, and `--zstd 3` picks a higher level for uploads. The
+web page compresses uploads too (add `?zstd=0` to its address to turn that
+off); its downloads and FTP are not compressed. Files that compress well go
+faster: over a cable, a 5 GB archive that shrinks to 28% uploaded at 125 MB/s
+instead of 88. Games and videos are usually compressed already, so they don't
+gain. A block that doesn't get smaller is sent as it is.
 
 ## File management
 

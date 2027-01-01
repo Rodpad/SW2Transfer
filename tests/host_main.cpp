@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <thread>
 
-std::string g_webPage, g_clientScript, g_favicon;
+Asset g_webPage, g_clientScript, g_favicon, g_zstdWasm;
 const char* g_buildLabel = "host";
 const char* g_appVersion = "host";
 Conn* makeHttpConn(int fd);
@@ -20,9 +20,15 @@ int main(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s <root> [httpPort [ftpPort]]\n", argv[0]); return 1; }
   signal(SIGPIPE, SIG_IGN);
   vfs::init(argv[1]);
-  std::ifstream w("romfs/web/index.html"); std::stringstream ss; ss << w.rdbuf(); g_webPage = ss.str();
-  { std::ifstream c("romfs/web/favicon.png", std::ios::binary); std::stringstream cs; cs << c.rdbuf(); g_favicon = cs.str(); }
-  { std::ifstream c("tools/sw2xfer.py"); std::stringstream cs; cs << c.rdbuf(); g_clientScript = cs.str(); }
+  auto asset = [](const char* path) {
+    std::ifstream w(path, std::ios::binary); std::stringstream ss; ss << w.rdbuf();
+    auto* s = new std::string(ss.str());
+    return Asset{s->data(), s->size()};
+  };
+  g_webPage = asset("romfs/web/index.html");
+  g_favicon = asset("romfs/web/favicon.png");
+  g_zstdWasm = asset("romfs/web/zstd.wasm.gz");
+  g_clientScript = asset("tools/sw2xfer.py");
   // Password settings next to the served folder; SW2T_PASSWORD sets one at start.
   auth::init(std::string(argv[1]) + "/../sw2t-settings.json");
   if (const char* pw = getenv("SW2T_PASSWORD")) auth::setPassword(pw);

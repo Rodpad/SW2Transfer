@@ -28,7 +28,7 @@
 #include <time.h>
 #include <string>
 
-std::string g_webPage, g_clientScript, g_favicon;
+Asset g_webPage, g_clientScript, g_favicon, g_zstdWasm;
 #include "buildid.h"
 const char* g_appVersion = APP_VERSION;
 // "1.4.3 (build 9dcfe17)": tells builds of the same version apart (app and plugin).
@@ -37,8 +37,8 @@ Conn* makeHttpConn(int fd);
 Conn* makeFtpConn(int fd);
 
 // Embedded copies of romfs/web (the plugin has no romfs); see tools/embed_assets.py.
-extern const unsigned char asset_index_html[], asset_favicon_png[], asset_sw2xfer_py[];
-extern const size_t asset_index_html_size, asset_favicon_png_size, asset_sw2xfer_py_size;
+extern const unsigned char asset_index_html[], asset_favicon_png[], asset_sw2xfer_py[], asset_zstd_wasm_gz[];
+extern const size_t asset_index_html_size, asset_favicon_png_size, asset_sw2xfer_py_size, asset_zstd_wasm_gz_size;
 
 // ---------------------------------------------------------------- process setup
 // The wrapper has set up the process (kaiHEN's plugin runtime); this replaces
@@ -257,9 +257,11 @@ int main(int argc, char** argv) {
   // restarted in place (paused, it has no port open to ask).
   if (FILE* f = fopen(RUNNING_FILE, "w")) { fprintf(f, "%s\nwrapper\n", g_buildLabel); fclose(f); }
 
-  g_webPage.assign((const char*)asset_index_html, asset_index_html_size);
-  g_favicon.assign((const char*)asset_favicon_png, asset_favicon_png_size);
-  g_clientScript.assign((const char*)asset_sw2xfer_py, asset_sw2xfer_py_size);
+  // Sent from the program itself: no copies of them in the plugin's small memory.
+  g_webPage = {(const char*)asset_index_html, asset_index_html_size};
+  g_favicon = {(const char*)asset_favicon_png, asset_favicon_png_size};
+  g_zstdWasm = {(const char*)asset_zstd_wasm_gz, asset_zstd_wasm_gz_size};
+  g_clientScript = {(const char*)asset_sw2xfer_py, asset_sw2xfer_py_size};
   vfs::init("");
   auth::init(SETTINGS);
   time_t settingsSeen = settingsTime(SETTINGS);
@@ -353,6 +355,8 @@ int main(int argc, char** argv) {
     if (g_connections > 0) lastBusy = nowSec();
     vfs::reap();
     popups::tick();
+    // A queue ends only by being looked at. (A tiny file can be over before its connection is seen here.)
+    if (queueInfo().state == QueueInfo::RUNNING) lastBusy = nowSec();
     if (++tick % 4 == 0) {
       zipstream::reap();
       // Forgets finished transfers. (Copies and checksums run with nobody connected.)

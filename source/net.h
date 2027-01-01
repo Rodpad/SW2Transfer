@@ -236,6 +236,8 @@ void heapGuard(size_t need = 0);
 // Buffers: how many exist, and memory use for the log.
 int bufLive();
 std::string memoryReport();
+// A built-in file (the web page, sw2xfer.py...): it stays where it is and is sent from there.
+struct Asset { const char* data = nullptr; size_t size = 0; bool empty() const { return size == 0; } };
 struct Buf {
   Buf(); ~Buf();         // counted (bufLive)
   std::vector<char> data;
@@ -295,7 +297,8 @@ extern ZStats g_zstats;
 #endif
 namespace zipstream { struct Stream; }
 struct Pump {
-  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP, SEND_GEN } mode = NONE;
+  enum Mode { NONE, SEND_MEM, SEND_FILE, RECV_FILE, SEND_ZIP, SEND_GEN, SEND_VIEW } mode = NONE;
+  const char* view = nullptr; size_t viewLen = 0;  // SEND_VIEW: bytes that stay put (an Asset), sent without a copy
   std::string mem; size_t memPos = 0;  // SEND_MEM: what to send. RECV_FILE: first bytes still waiting for a buffer
   vfs::FileRef file;
   int64_t nextOff = 0;          // next file offset to read/write
@@ -310,6 +313,7 @@ struct Pump {
   std::shared_ptr<zipstream::Stream> zip;  // SEND_ZIP (nextOff/remaining count stream bytes)
 
   void sendMem(std::string s);
+  void sendView(const char* p, size_t n);
   // Sends what g produces, piece by piece: it runs on the disk pool, puts the
   // next piece in its argument and returns whether there may be more.
   using Gen = std::function<bool(std::string&)>;

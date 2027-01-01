@@ -61,10 +61,10 @@ CXXFLAGS := -I$(KAIHEN)/include $(CXXFLAGS)
 LIBDIRS  := -L$(KAIHEN)/build $(LIBDIRS)
 endif
 
-SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp plugin/popups.cpp plugin/popup_card.cpp
+SRCS     := source/net.cpp source/http.cpp source/ftp.cpp source/vfs.cpp source/sysfs.cpp source/zipstream.cpp source/ops.cpp source/auth.cpp plugin/plugin_main.cpp plugin/popups.cpp plugin/popup_card.cpp plugin/spare.cpp
 OFILES   := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/assets.o $(BUILD)/notify.o $(BUILD)/third_party/zstd/zstd.o
 WRAPPER_OFILES := $(BUILD)/plugin/wrapper_main.o $(BUILD)/plugin/wrapper_entry.o
-ASSETS   := romfs/web/index.html romfs/web/favicon.png tools/sw2xfer.py
+ASSETS   := romfs/web/index.html romfs/web/favicon.png romfs/web/zstd.wasm.gz tools/sw2xfer.py
 
 # The popups: sw2-notify-lib. It is built with its two questions about
 # how the program was started answered by plugin/popups.cpp (see there), and
@@ -100,7 +100,8 @@ stamp:
 $(BUILD)/assets.cpp: $(ASSETS) tools/embed_assets.py
 	@mkdir -p $(BUILD)
 	@python3 tools/embed_assets.py $@ asset_index_html=romfs/web/index.html \
-	    asset_favicon_png=romfs/web/favicon.png asset_sw2xfer_py=tools/sw2xfer.py
+	    asset_favicon_png=romfs/web/favicon.png asset_sw2xfer_py=tools/sw2xfer.py \
+	    asset_zstd_wasm_gz=romfs/web/zstd.wasm.gz
 
 $(BUILD)/%.o: %.cpp Makefile.plugin
 	@mkdir -p $(dir $@)

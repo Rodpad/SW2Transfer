@@ -1,3 +1,6 @@
+#if defined(__SWITCH__) && defined(SW2_PLUGIN)
+#include "../plugin/spare.h"
+#endif
 #include "net.h"
 #include "ops.h"
 #include "zipstream.h"
@@ -396,31 +399,46 @@ std::vector<TransferRef> transfersActive(double keepSec) {
 // ------------------------------------------------------------------ cancel
 std::atomic<int> g_cancelEpoch{0};
 static std::mutex idMu;
-static std::map<std::string, uint64_t> knownIds;  // id: when it was last seen (a count)
-static std::set<std::string> cancelledIds;
-static uint64_t idSeq = 0;
 #ifdef SW2_PLUGIN
 static const size_t MAX_IDS = 512;  // every file sent has an id: only the latest matter
 #else
 static const size_t MAX_IDS = 4096;
 #endif
+// Kept as hashes in tables that are always there: an allocation for each of
+// them would leave the plugin's free memory in hundreds of small pieces.
+static struct { uint64_t id, seen; } knownIds[MAX_IDS];  // seen: a count (0: free)
+static uint64_t cancelledIds[2 * MAX_IDS];                // the latest, in turn (0: free)
+static size_t cancelledNext = 0;
+static uint64_t idSeq = 0;
+static uint64_t idHash(const std::string& id) {  // FNV-1a
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : id) h = (h ^ c) * 1099511628211ull;
+  return h ? h : 1;
+}
 
 bool xferIdAllowed(const std::string& id) {
   if (id.empty()) return true;
+  const uint64_t h = idHash(id);
   std::lock_guard<std::mutex> lk(idMu);
-  if (cancelledIds.count(id)) return false;
-  knownIds[id] = ++idSeq;
-  if (knownIds.size() > MAX_IDS)  // forget the older half
-    for (auto it = knownIds.begin(); it != knownIds.end();) it = idSeq - it->second >= MAX_IDS / 2 ? knownIds.erase(it) : std::next(it);
+  for (uint64_t c : cancelledIds) if (c == h) return false;
+  auto* slot = &knownIds[0];  // its own, or else the one not seen for longest
+  for (auto& k : knownIds) {
+    if (k.seen && k.id == h) { slot = &k; break; }
+    if (k.seen < slot->seen) slot = &k;
+  }
+  slot->id = h; slot->seen = ++idSeq;
   return true;
 }
 
 void cancelAll(const char* by) {
   {
     std::lock_guard<std::mutex> lk(idMu);
-    if (cancelledIds.size() > MAX_IDS) cancelledIds.clear();  // (from earlier cancels)
-    for (auto& k : knownIds) cancelledIds.insert(k.first);
-    knownIds.clear();
+    for (auto& k : knownIds) {
+      if (!k.seen) continue;
+      cancelledIds[cancelledNext] = k.id;
+      cancelledNext = (cancelledNext + 1) % (2 * MAX_IDS);
+      k.seen = 0;
+    }
   }
   logf("cancel: start (%s)", by);
   g_cancelEpoch++;
@@ -682,7 +700,13 @@ std::string memoryReport() try {
 #endif
   snprintf(b, sizeof b, "heap %d KB in use, %d KB free in %d piece(s), %d buffer(s)", (int)(mi.uordblks >> 10),
            (int)(fr >> 10), (int)mi.ordblks, (int)g_bufLive);
+#ifdef SW2_PLUGIN
+  char c[120];
+  snprintf(c, sizeof c, ", longest piece about %d KB, spare memory needed %d time(s), up to %d KB", (int)(spare::largestFree() >> 10), spare::used(), (int)(spare::peak() >> 10));
+  return b + socketReport() + c;
+#else
   return b + socketReport();
+#endif
 #endif
 } catch (const std::bad_alloc&) { return "heap full"; }  // (short: no allocation)
 
@@ -880,13 +904,14 @@ void Pump::reset() {
   parked = false; gen.reset(); genJob.reset(); genOut.reset(); lastGo = nowSec();
   if (stat) { transferDetach(stat); stat.reset(); }
   file.reset(); zip.reset();
-  mem.clear(); memPos = 0;
+  mem.clear(); memPos = 0; view = nullptr; viewLen = 0;
   mode = NONE; nextOff = 0; remaining = -1; srcEnd = false; failed = false; error.clear(); moved = 0;
 #ifdef SW2_ZSTD
   zstd = false; zhave = 0; zrawLeft = 0; zpack.reset(); zskip = 0;
 #endif
 }
 void Pump::sendMem(std::string s) { reset(); mode = SEND_MEM; mem = std::move(s); srcEnd = true; }
+void Pump::sendView(const char* p, size_t n) { reset(); mode = SEND_VIEW; view = p; viewLen = n; srcEnd = true; }
 void Pump::sendGen(Gen g) { reset(); mode = SEND_GEN; gen = std::make_shared<Gen>(std::move(g)); tick(); }
 void Pump::sendFile(vfs::FileRef f, int64_t off, int64_t len, TransferRef st) {
   reset(); mode = SEND_FILE; file = f; stat = st; nextOff = off;
@@ -1133,6 +1158,7 @@ short Pump::events() const {
   if (failed) return 0;
   switch (mode) {
     case SEND_MEM: case SEND_GEN: return memPos < mem.size() ? POLLOUT : 0;
+    case SEND_VIEW: return memPos < viewLen ? POLLOUT : 0;
     case SEND_FILE: return parked || (!q.empty() && q.front()->state == Buf::FULL) ? POLLOUT : 0;
     case SEND_ZIP: return parked || (!q.empty() && q.front()->state == Buf::FULL && q.front()->posted) ? POLLOUT : 0;
     case RECV_FILE:
@@ -1206,6 +1232,15 @@ void Pump::onReadable(int fd) {
 void Pump::onWritable(int fd) {
   if (stat) boost(fd);
   if (failed) return;
+  if (mode == SEND_VIEW) {
+    while (memPos < viewLen) {
+      ssize_t n = send(fd, view + memPos, viewLen - memPos, 0);
+      if (n > 0) { memPos += n; moved += n; g_bytesDown += n; continue; }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+      failed = true; error = "connection lost"; return;
+    }
+    return;
+  }
   if (mode == SEND_MEM || mode == SEND_GEN) {
     while (memPos < mem.size()) {
       ssize_t n = send(fd, mem.data() + memPos, mem.size() - memPos, 0);
@@ -1247,6 +1282,7 @@ bool Pump::busy() const {
 bool Pump::finished() const {
   if (mode == NONE) return true;
   if (mode == SEND_MEM) return memPos >= mem.size();
+  if (mode == SEND_VIEW) return memPos >= viewLen;
   if (mode == SEND_GEN) return srcEnd && !genJob && memPos >= mem.size();
   return srcEnd && q.empty() && (mode != RECV_FILE || mem.empty());
 }

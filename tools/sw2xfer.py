@@ -302,16 +302,32 @@ class QueueReport:
         self.send(self.cl, how)
 
 
+class ZstdMissing(RuntimeError):
+    """Compressed transfers can't be used: this Python or the Switch lacks zstd."""
+
+
 class Zstd:
-    """Compressed transfers (--zstd): a request's body is blocks of up to the size
+    """Compressed transfers (the default where they can be; --no-zstd: never): a request's body is blocks of up to the size
     the Switch says it takes, each compressed on its own (or sent as it is when that is not
     at least 3% smaller) behind an 8-byte header: stored length (bit 31: not
     compressed), original length."""
 
+    @staticmethod
+    def start(cl, level):
+        """A Zstd for this transfer, or None to go uncompressed. level None: nothing
+        was asked for, so compress at level 1 if this computer and the Switch can,
+        and carry on without a word if not. A level: --zstd was given, so say why not."""
+        try:
+            return Zstd(cl, 1 if level is None else level)
+        except ZstdMissing:
+            if level is None:
+                return None
+            raise
+
     def __init__(self, cl, level):
         info = cl.api("GET", "/api/info")
         if not info.get("zstd"):
-            raise RuntimeError("this SW2Transfer can't take compressed transfers: leave out --zstd, or update SW2Transfer on the Switch")
+            raise ZstdMissing("this SW2Transfer can't take compressed transfers: leave out --zstd, or update SW2Transfer on the Switch")
         self.block, self.level = info["zstd"], level
         # uploads: a request of whole blocks, so the Switch writes no small pieces in between
         self.fit = lambda chunk: max(1, chunk // self.block) * self.block
@@ -330,7 +346,7 @@ class Zstd:
             try:
                 import zstandard
             except ImportError:
-                raise RuntimeError("--zstd needs Python 3.14, or the zstandard package: python3 -m pip install zstandard")
+                raise ZstdMissing("--zstd needs Python 3.14, or the zstandard package: python3 -m pip install zstandard")
             self.make = lambda: zstandard.ZstdCompressor(level=level)
             self.run = lambda c, d: c.compress(d)
             self.undo = lambda d, n: zstandard.ZstdDecompressor().decompress(d, max_output_size=n)
@@ -1289,7 +1305,8 @@ def main():
     p.add_argument("-n", "--connections", type=int, default=8, help="connections for a transfer, 1 to 8 (default 8)")
     p.add_argument("--chunk", type=parse_size, default=2 << 20)
     p.add_argument("--zstd", type=int, nargs="?", const=1, metavar="LEVEL",
-                   help="upload and download: compress on the way (needs the zstandard package, or Python 3.14); level 1 (default, fastest) to 19 for uploads, downloads are always at 1")
+                   help="upload and download: compress on the way. This is already the default, at level 1, when this Python can (Python 3.14, or the zstandard package) and the Switch takes it; give a LEVEL of 1 (fastest) to 19 for uploads (downloads are always at 1)")
+    p.add_argument("--no-zstd", dest="no_zstd", action="store_true", help="upload and download: don't compress on the way")
     p.add_argument("-r", "--recursive", action="store_true")
     p.add_argument("--names", choices=["ask", "plain", "keep", "skip"],
                    help="file names with characters or symbols the Switch 2 can't read (curly quotes, long dashes, accents...): ask (default), plain (rename, e.g. Cancion for Canci\u00f3n), keep, or skip those files")
@@ -1314,18 +1331,19 @@ def main():
     cl = Client(a.host, a.port)
     try:
         if a.cmd in ("upload", "put"):  # put/get: older names
-            if a.zstd is not None:
-                cl.zstd = Zstd(cl, a.zstd)
+            if not a.no_zstd:
+                cl.zstd = Zstd.start(cl, a.zstd)
+            if cl.zstd:
                 a.chunk = cl.zstd.fit(a.chunk)
             cmd_put(cl, a)
-            if cl.zstd and cl.zstd.raw:
+            if cl.zstd and cl.zstd.raw and (a.zstd is not None or cl.zstd.wire < cl.zstd.raw * 0.97):  # (unasked: only when it helped)
                 z = cl.zstd
                 print(f"sent {human(z.wire)} for {human(z.raw)} ({100 * z.wire / z.raw:.0f}%), zstd level {z.level}")
         elif a.cmd in ("download", "get"):
-            if a.zstd is not None and not a.zip:
-                cl.zstd = Zstd(cl, a.zstd)
+            if not a.no_zstd and not a.zip:
+                cl.zstd = Zstd.start(cl, a.zstd)
             cmd_get(cl, a)
-            if cl.zstd and cl.zstd.down_raw:
+            if cl.zstd and cl.zstd.down_raw and (a.zstd is not None or cl.zstd.down_wire < cl.zstd.down_raw * 0.97):
                 z = cl.zstd
                 print(f"received {human(z.down_wire)} for {human(z.down_raw)} ({100 * z.down_wire / z.down_raw:.0f}%), zstd level 1")
         elif a.cmd == "ls":

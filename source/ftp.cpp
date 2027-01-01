@@ -237,7 +237,7 @@ struct FtpConn : Conn {
     // Sent in pieces, read on the disk pool: a folder of any length takes little memory.
     pump.sendGen([l, one, style](std::string& s) mutable {
       std::string e2;
-      while (s.size() < 24000) {
+      while (s.size() < 12000) {
         std::vector<vfs::Entry> ents;
         if (!l) ents.swap(one);
         else if (!l->next(ents, e2)) return false;

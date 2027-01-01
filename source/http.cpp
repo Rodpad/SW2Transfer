@@ -37,7 +37,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
-extern std::string g_webPage, g_clientScript, g_favicon;
+extern Asset g_webPage, g_clientScript, g_favicon, g_zstdWasm;
 extern const char* g_appVersion;
 
 namespace {
@@ -143,31 +143,55 @@ bool takeTransferSlot() {
 //   T id up copy cancelled bytes total conns peakConns startedAgo activeAgo via path
 //   Q id state receiving sending speed done total files filesLeft filesDone filesFailed eta seconds endedAgo   (QueueInfo)
 //   L logLine
-std::string statusText() {
-  auto clean = [](std::string v) { for (auto& c : v) if (c == '\t' || c == '\n' || c == '\r') c = ' '; return v; };
-  double t = nowSec();
-  char b[256];
+// It goes out in pieces (chunked when keepAlive), so that a long list of
+// transfers never needs one long stretch of memory.
+Pump::Gen statusGen(bool keepAlive) {
+  struct St { std::vector<TransferRef> xs; size_t i = 0; int stage = 0; double t = 0; };
+  auto st = std::make_shared<St>();
+  return [st, keepAlive](std::string& s) {
+    auto clean = [](std::string v) { for (auto& c : v) if (c == '\t' || c == '\n' || c == '\r') c = ' '; return v; };
+    char b[256];
+    if (st->stage == 0) {
+      st->t = nowSec();
 #ifdef SW2_PLUGIN
-  const int background = 1;
+      const int background = 1;
 #else
-  const int background = 0;
+      const int background = 0;
 #endif
-  snprintf(b, sizeof b, "S\t%s\t%d\t%lld\t%lld\t%d\t%.0f\t%d\t", g_buildLabel, background, (long long)g_bytesUp.load(),
-           (long long)g_bytesDown.load(), g_connections.load(), g_startedAt > 0 ? t - g_startedAt : 0.0, g_ftpPort.load());
-  std::string out = b + clean(g_sockMode) + "\n";
-  for (auto& x : transfersActive(8.0)) {
-    snprintf(b, sizeof b, "T\t%llu\t%d\t%d\t%d\t%lld\t%lld\t%d\t%d\t%.2f\t%.2f\t", (unsigned long long)x->id, x->upload ? 1 : 0,
-             x->copy ? 1 : 0, x->cancelled ? 1 : 0, (long long)x->bytes.load(), (long long)x->total.load(), x->conns.load(),
-             x->peakConns.load(), t - x->started, t - x->lastActive);
-    out += b + (x->via.empty() ? std::string("-") : x->via) + "\t" + clean(x->path) + "\n";
-  }
-  const QueueInfo i = queueInfo();
-  snprintf(b, sizeof b, "Q\t%llu\t%d\t%d\t%d\t%.0f\t%lld\t%lld\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%.1f\n", (unsigned long long)i.id, (int)i.state,
-           i.receiving ? 1 : 0, i.sending ? 1 : 0, i.speed, (long long)i.done, (long long)i.total, i.files, i.filesLeft, i.filesDone,
-           i.filesFailed, i.eta, i.seconds, i.endedAgo);
-  out += b;
-  for (auto& l : recentLog(12)) out += "L\t" + clean(l) + "\n";
-  return out;
+      snprintf(b, sizeof b, "S\t%s\t%d\t%lld\t%lld\t%d\t%.0f\t%d\t", g_buildLabel, background, (long long)g_bytesUp.load(),
+               (long long)g_bytesDown.load(), g_connections.load(), g_startedAt > 0 ? st->t - g_startedAt : 0.0, g_ftpPort.load());
+      s += b + clean(g_sockMode) + "\n";
+      st->xs = transfersActive(8.0);
+      st->stage = 1;
+    }
+    if (st->stage == 1) {
+      const double t = st->t;
+      for (; st->i < st->xs.size() && s.size() < 6000; st->i++) {
+        auto& x = st->xs[st->i];
+        snprintf(b, sizeof b, "T\t%llu\t%d\t%d\t%d\t%lld\t%lld\t%d\t%d\t%.2f\t%.2f\t", (unsigned long long)x->id, x->upload ? 1 : 0,
+                 x->copy ? 1 : 0, x->cancelled ? 1 : 0, (long long)x->bytes.load(), (long long)x->total.load(), x->conns.load(),
+                 x->peakConns.load(), t - x->started, t - x->lastActive);
+        s += b + (x->via.empty() ? std::string("-") : x->via) + "\t" + clean(x->path) + "\n";
+      }
+      if (st->i >= st->xs.size()) { std::vector<TransferRef>().swap(st->xs); st->stage = 2; }
+    }
+    if (st->stage == 2 && s.size() < 6000) {
+      const QueueInfo i = queueInfo();
+      snprintf(b, sizeof b, "Q\t%llu\t%d\t%d\t%d\t%.0f\t%lld\t%lld\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%.1f\n", (unsigned long long)i.id, (int)i.state,
+               i.receiving ? 1 : 0, i.sending ? 1 : 0, i.speed, (long long)i.done, (long long)i.total, i.files, i.filesLeft, i.filesDone,
+               i.filesFailed, i.eta, i.seconds, i.endedAgo);
+      s += b;
+      for (auto& l : recentLog(12)) s += "L\t" + clean(l) + "\n";
+      st->stage = 3;
+    }
+    const bool go = st->stage < 3;
+    if (keepAlive) {  // (no chunks otherwise: the answer ends where the connection does)
+      char h[24]; snprintf(h, sizeof h, "%zx\r\n", s.size());
+      s.insert(0, h); s += "\r\n";
+      if (!go) s += "0\r\n\r\n";
+    }
+    return go;
+  };
 }
 
 struct HttpConn : Conn {
@@ -257,7 +281,7 @@ struct HttpConn : Conn {
       if (more && *more) { pump.sendGen(std::move(*more)); state = SENDING; epoch = g_cancelEpoch; }
       else finishRequest();
     }
-    if ((state == BODY_PUMP || state == SENDING) && pump.mode != Pump::SEND_GEN && epoch != g_cancelEpoch) { fail("cancelled"); return; }
+    if ((state == BODY_PUMP || state == SENDING) && pump.mode != Pump::SEND_GEN && pump.mode != Pump::SEND_VIEW && epoch != g_cancelEpoch) { fail("cancelled"); return; }
     if (state == BODY_PUMP || state == SENDING) {
       pump.tick();
       if (pump.failed) { fail(pump.error); return; }
@@ -319,7 +343,11 @@ struct HttpConn : Conn {
   }
 
   void readHeaders() {
+#ifdef SW2_PLUGIN
+    char b[4096];  // (what comes of the body with it is copied twice: kept short, for the plugin's memory)
+#else
     char b[16384];
+#endif
     for (;;) {
       ssize_t n = recv(fd, b, sizeof b, 0);
       if (n == 0) { dead = true; return; }
@@ -343,6 +371,16 @@ struct HttpConn : Conn {
   void respond(int code, const std::string& type, const std::string& body, const std::string& extra = "") {
     respondHead(code, type, (int64_t)body.size(), extra);
     if (method != "HEAD") out += body;
+  }
+  // A built-in file goes out from where it is, as much at a time as the socket
+  // takes: nothing of its size is copied, so it still loads when the plugin's
+  // free memory is in small pieces.
+  void respondAsset(const char* type, const Asset& a, const std::string& extra = "") {
+    if (a.empty()) { respond(404, "text/plain", ""); return finishRequest(); }
+    respondHead(200, type, (int64_t)a.size, extra);
+    if (method == "HEAD") return finishRequest();
+    pump.sendView(a.data, a.size);
+    state = SENDING; epoch = g_cancelEpoch;
   }
   void respondHead(int code, const std::string& type, int64_t len, const std::string& extra = "") {
     out += headString(code, type, len, keepAlive, extra);
@@ -445,7 +483,7 @@ struct HttpConn : Conn {
     // Password: everything except the page itself, its icon, the client
     // script, info and login needs a valid token when a password is set.
     bool open = (method == "GET" && (reqPath == "/" || reqPath == "/index.html" || reqPath == "/favicon.png" ||
-                                     reqPath == "/favicon.ico" || reqPath == "/sw2xfer.py")) ||
+                                     reqPath == "/favicon.ico" || reqPath == "/sw2xfer.py" || reqPath == "/zstd.wasm")) ||
                 reqPath == "/api/info" || reqPath == "/api/login" || reqPath == "/api/logout";
     // The console itself (the app showing the background plugin) needs no
     // password: only software on the console can connect from 127.0.0.1, and it
@@ -453,10 +491,13 @@ struct HttpConn : Conn {
     bool local = peerName() == "127.0.0.1";
     if (!open && !local && auth::enabled() && !auth::checkToken(token()))
       return refuse(401, "{\"ok\":false,\"error\":\"password required\",\"login\":true}");
-    if (reqPath == "/api/status") {  // for the app's screen (tab-separated; see statusText)
+    if (reqPath == "/api/status") {  // for the app's screen (tab-separated; see statusGen)
       drainBody();
-      respond(200, "text/plain; charset=utf-8", statusText());
-      return finishRequest();
+      respondHead(200, "text/plain; charset=utf-8", -1);
+      if (method == "HEAD") return finishRequest();
+      pump.sendGen(statusGen(keepAlive));
+      state = SENDING; epoch = g_cancelEpoch;
+      return;
     }
     if (method == "POST" && reqPath == "/api/pause") {  // the app opened: it serves while it is open
       drainBody();
@@ -522,11 +563,13 @@ struct HttpConn : Conn {
       if (state == PARKED) state = HEADERS;
     }
     if (method == "GET" && (reqPath == "/" || reqPath == "/index.html")) {
-      respond(200, "text/html; charset=utf-8", g_webPage); return finishRequest();
+      return respondAsset("text/html; charset=utf-8", g_webPage);
     }
     if (method == "GET" && (reqPath == "/favicon.png" || reqPath == "/favicon.ico")) {
-      respond(g_favicon.empty() ? 404 : 200, "image/png", g_favicon, "");
-      return finishRequest();
+      return respondAsset("image/png", g_favicon);
+    }
+    if (method == "GET" && reqPath == "/zstd.wasm") {  // the web page's compressor for uploads, kept gzipped
+      return respondAsset("application/wasm", g_zstdWasm, "Content-Encoding: gzip\r\n");
     }
     if (reqPath == "/api/speed" && (method == "GET" || method == "PUT")) {  // network test: no SD access
       if (method == "GET") {
@@ -545,8 +588,7 @@ struct HttpConn : Conn {
       return discard();
     }
     if (method == "GET" && reqPath == "/sw2xfer.py") {
-      respond(200, "text/x-python; charset=utf-8", g_clientScript, "Content-Disposition: attachment; filename=\"sw2xfer.py\"\r\n");
-      return finishRequest();
+      return respondAsset("text/x-python; charset=utf-8", g_clientScript, "Content-Disposition: attachment; filename=\"sw2xfer.py\"\r\n");
     }
     if (reqPath == "/api/info") {
       int64_t fr = vfs::freeSpace();
@@ -591,7 +633,7 @@ struct HttpConn : Conn {
         auto bad = std::make_shared<std::string>();  // why the folder could not be read further
         auto fill = [path, l, first, bad](std::string& s) mutable {
           std::vector<vfs::Entry> ents; std::string e;
-          while (s.size() < 24000) {
+          while (s.size() < 12000) {
             if (!l->next(ents, e)) {
               if (!e.empty()) { logf("listing %s: %s", path.c_str(), e.c_str()); *bad = e; throw std::bad_alloc(); }  // breaks the answer off
               s += "]}";

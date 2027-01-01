@@ -11,10 +11,10 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 APP_TITLE	:=	SW2Transfer
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	2.4.0
+APP_VERSION	:=	2.4.1
 # make TEST=2: test build 2 of the next version. The homebrew menu shows
-# "SW2Transfer TEST 2", the app and the plugin "2.4.0-test2" (which the update
-# check treats as 2.4.0). Raise it for every build that goes on a Switch.
+# "SW2Transfer TEST 2", the app and the plugin "2.4.1-test2" (which the update
+# check treats as 2.4.1). Raise it for every build that goes on a Switch.
 ifneq ($(strip $(TEST)),)
   APP_TITLE	:=	SW2Transfer TEST $(TEST)
   APP_VERSION	:=	$(APP_VERSION)-test$(TEST)

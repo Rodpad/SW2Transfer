@@ -391,6 +391,7 @@ const srcOf = (p) => sources.find((s) => s.path !== "/" && (p === s.path || p.st
 // The NAND and the game card open only while the SW2Transfer app is open on the
 // Switch: the background plugin, which serves when the app is closed, can't.
 let servedBy = "";   // "app" or "plugin", from /api/info
+let zBlock = 0;      // compressed uploads: the largest block the Switch takes (0: none), from /api/info
 let sawApp = false;  // the app served this page at some point
 let waitingForApp = false;  // the listing says to open the app
 let sourcesKey = "";
@@ -734,6 +735,7 @@ function gotInfo(j) {
   const by = j.background ? "plugin" : "app";
   const was = servedBy;
   servedBy = by;
+  zBlock = j.zstd || 0;
   if (by === "app") sawApp = true;
   const key = by + JSON.stringify(j.sources || []);  // rebuilt only on a change (an open menu would close)
   if (key !== sourcesKey) { sourcesKey = key; sources = [{ path: "/", name: "SD card" }, ...(j.sources || [])]; fillSources(); }
@@ -1039,7 +1041,7 @@ function paint() {
     else if (x.state === "browser") { el.classList.add("done"); s.textContent = `${human(x.size)} passed to your browser's downloads`; }
     else if (x.state === "skipped") { el.classList.add("done"); s.textContent = "Skipped: already on the Switch"; }
     else if (x.state === "done" && x.up === "sum") { el.classList.add("done", "sumdone"); s.textContent = "Click to show the checksum"; }
-    else if (x.state === "done") { el.classList.add("done"); s.textContent = `${human(x.size)} in ${sec.toFixed(1)} s · ${mbs.toFixed(1)} MB/s` + (x.nameNote ? ` · ${x.nameNote}` : ""); }
+    else if (x.state === "done") { el.classList.add("done"); s.textContent = `${human(x.size)} in ${sec.toFixed(1)} s · ${mbs.toFixed(1)} MB/s` + (x.sent > 0 && x.sent < x.size * 0.97 ? ` · compressed to ${Math.max(1, Math.round(100 * x.sent / x.size))}%` : "") + (x.nameNote ? ` · ${x.nameNote}` : ""); }
     else { el.classList.add("failed"); s.textContent = x.error || "Failed"; }
   }
   const left = upQueue.length, n = (k) => `${k.toLocaleString()} ${k === 1 ? "file" : "files"}`;
@@ -1099,6 +1101,72 @@ async function parallel(count, n, task) {
   if (failed) throw failed;
 }
 const settings = () => ({ n: 8, chunk: 2 * 1048576 });  // the fastest in tests
+
+// Uploads go compressed (zstd, level 1) when the Switch takes that: a piece
+// becomes blocks of up to the size /api/info gives, each compressed on its own
+// or left as it is when that isn't at least 3% smaller, and the Switch unpacks
+// them as it writes. The compressor is /zstd.wasm, run in background workers
+// so the page stays smooth. Anything missing or failing (an old browser, no
+// memory) and uploads go as they are. ?zstd=0 in the address turns it off.
+const zOff = new URLSearchParams(location.search).get("zstd") === "0";
+const Z_WORKER = `let ready;
+onmessage = async (e) => {
+  const d = e.data;
+  if (d.mod) { ready = WebAssembly.instantiate(d.mod, {}).then((i) => i.exports); ready.catch(() => {}); return; }
+  try {
+    const x = await ready, src = new Uint8Array(await d.blob.arrayBuffer()), p = x.room(src.length, d.block);
+    if (!p) throw 0;
+    new Uint8Array(x.memory.buffer, p, src.length).set(src);
+    const n = x.pack(src.length, d.block, 1);
+    if (!n) throw 0;
+    const out = new Uint8Array(x.memory.buffer, x.out(), n).slice();
+    postMessage({ id: d.id, out }, [out.buffer]);
+  } catch (err) { postMessage({ id: d.id }); }
+};`;
+let zPoolP = null;
+function zPool() {  // the workers, or null when uploads can't be compressed here
+  return zPoolP || (zPoolP = (async () => {
+    try {
+      if (!window.Worker || !window.WebAssembly) return null;
+      const r = await fetch("/zstd.wasm");
+      if (!r.ok) return null;
+      const mod = await WebAssembly.compile(await r.arrayBuffer());
+      const url = URL.createObjectURL(new Blob([Z_WORKER], { type: "text/javascript" }));
+      const idle = [], waiting = [], jobs = new Map();
+      let seq = 0, broken = false;
+      const giveUp = () => { broken = true; for (const j of jobs.values()) j(null); jobs.clear(); for (const w of waiting.splice(0)) w(null); };
+      for (let i = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)); i > 0; i--) {
+        const w = new Worker(url);
+        w.onmessage = (e) => {
+          const j = jobs.get(e.data.id); jobs.delete(e.data.id);
+          const next = waiting.shift();
+          if (next) next(w); else idle.push(w);
+          if (j) j(e.data.out || null);
+        };
+        w.onerror = giveUp;
+        w.postMessage({ mod });
+        idle.push(w);
+      }
+      return {
+        // A piece (a Blob, read in the worker) as the blocks the Switch takes, or null to send it as it is.
+        async pack(blob, block) {
+          if (broken) return null;
+          const w = idle.pop() || await new Promise((r) => waiting.push(r));
+          if (!w) return null;
+          const id = ++seq;
+          return new Promise((r) => { jobs.set(id, r); w.postMessage({ id, blob, block }); });
+        },
+      };
+    } catch (e) { return null; }
+  })());
+}
+const zOn = async () => !zOff && zBlock > 0 && !!(await zPool());
+// What to send for a piece of an upload, and what to add to its address.
+async function zBody(blob) {
+  if (!blob.size || !(await zOn())) return { body: blob, tag: "", sent: blob.size };
+  const out = await (await zPool()).pack(blob, zBlock);
+  return out ? { body: new Blob([out]), tag: `&z=1&raw=${blob.size}`, sent: out.length } : { body: blob, tag: "", sent: blob.size };
+}
 // Up to FILES_AT_ONCE files are in flight, one connection each; connections
 // with no file of their own help a big file with its next chunks. So many
 // files go four at a time and a file on its own gets every connection. (From
@@ -1158,7 +1226,8 @@ function queueUpload(file, remote, note) { upQueue.push({ file, remote, note, q:
 async function pumpUploads() {
   if (upBusy) return; upBusy = true;
   while (upQueue.length) {
-    const { n, chunk } = settings();
+    // Compressed: pieces of whole blocks, so the Switch writes no small pieces in between.
+    const { n } = settings(), chunk = (await zOn()) ? 2 * zBlock : settings().chunk;
     // Cancel transfer (from the duplicate question) stops this queue only.
     const runCtl = new AbortController(), started = [];
     const signal = AbortSignal.any ? AbortSignal.any([abortCtl.signal, runCtl.signal]) : abortCtl.signal, active = [];
@@ -1206,7 +1275,9 @@ async function pumpUploads() {
             x.t0 = performance.now();
             if (file.size <= chunk) {
               // No offset: the Switch creates (or replaces) the file in this one request.
-              await withRetry(async () => check(await fetch(`/ul${enc(remote)}?total=${file.size}&x=${f.id}&queue=${q.param()}`, { method: "PUT", body: file, signal })));
+              const z = await zBody(file);
+              await withRetry(async () => check(await fetch(`/ul${enc(remote)}?total=${file.size}&x=${f.id}&queue=${q.param()}${z.tag}`, { method: "PUT", body: z.body, signal })));
+              x.sent = z.sent;
               x.done = file.size; x.state = "done"; x.t1 = performance.now(); q.moved(file.size); q.finished(); drop(f); refreshSoon();
             } else {
               await withRetry(async () => check(await fetch("/api/create?" + new URLSearchParams({ path: remote, size: file.size, x: f.id }), { method: "POST", signal })));
@@ -1214,7 +1285,9 @@ async function pumpUploads() {
             }
           } else {
             const part = file.slice(task.off, Math.min(task.off + chunk, file.size));
-            await withRetry(async () => { if (signal.aborted) throw new Cancelled(); check(await fetch(`/ul${enc(remote)}?offset=${task.off}&total=${file.size}&x=${f.id}&queue=${q.param()}`, { method: "PUT", body: part, signal })); });
+            const z = await zBody(part);
+            await withRetry(async () => { if (signal.aborted) throw new Cancelled(); check(await fetch(`/ul${enc(remote)}?offset=${task.off}&total=${file.size}&x=${f.id}&queue=${q.param()}${z.tag}`, { method: "PUT", body: z.body, signal })); });
+            x.sent = (x.sent || 0) + z.sent;
             x.done += part.size; f.left -= part.size;
             q.moved(part.size); if (f.dead) q.bytes += part.size;  // (given up: only what has moved counts)
             if (f.left <= 0 && !f.dead) { x.state = "done"; x.t1 = performance.now(); q.finished(); drop(f); refreshSoon(); }

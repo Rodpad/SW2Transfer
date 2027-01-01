@@ -25,7 +25,7 @@
 #include "ops.h"
 #include "auth.h"
 
-std::string g_webPage, g_clientScript, g_favicon;
+Asset g_webPage, g_clientScript, g_favicon, g_zstdWasm;
 #include "buildid.h"
 const char* g_appVersion = APP_VERSION;
 // "1.4.3 (build 9dcfe17)": tells builds of the same version apart (app and plugin).
@@ -892,9 +892,16 @@ int main(int argc, char** argv) {
   std::string sockMode = initSockets();
   logf("sockets: %s", sockMode.empty() ? "FAILED" : sockMode.c_str());
   g_sockMode = sockMode;
-  { std::ifstream w("romfs:/web/index.html"); std::stringstream ss; ss << w.rdbuf(); g_webPage = ss.str(); }
-  { std::ifstream w("romfs:/web/favicon.png", std::ios::binary); std::stringstream ss; ss << w.rdbuf(); g_favicon = ss.str(); }
-  { std::ifstream w("romfs:/web/sw2xfer.py"); std::stringstream ss; ss << w.rdbuf(); g_clientScript = ss.str(); }
+  // The built-in files, read once and kept for as long as the app runs.
+  auto asset = [](const char* path) {
+    std::ifstream w(path, std::ios::binary); std::stringstream ss; ss << w.rdbuf();
+    auto* s = new std::string(ss.str());
+    return Asset{s->data(), s->size()};
+  };
+  g_webPage = asset("romfs:/web/index.html");
+  g_favicon = asset("romfs:/web/favicon.png");
+  g_zstdWasm = asset("romfs:/web/zstd.wasm.gz");
+  g_clientScript = asset("romfs:/web/sw2xfer.py");
   logf("start: files and password");
   vfs::init("");
   auth::init("sdmc:/switch/sw2transfer/settings.json");
