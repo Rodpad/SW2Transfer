@@ -328,10 +328,14 @@ QueueInfo queueInfo() noexcept {
   queueTickLocked(t);
   QueueInfo i = session.info;
   if (i.state == QueueInfo::NONE) return i;
-  if (i.state != QueueInfo::RUNNING) { i.endedAgo = t - session.ended; return i; }
+  if (i.state != QueueInfo::RUNNING) {
+    i.receiving = session.lastUp >= 0; i.sending = session.lastDown >= 0;  // what it did, for its last popup
+    i.endedAgo = t - session.ended; return i;
+  }
   i.seconds = t - session.started;
   i.speed = session.speed.get();
   i.receiving = t - session.lastUp < 3; i.sending = t - session.lastDown < 3;
+  if (!i.receiving && !i.sending) (session.lastDown > session.lastUp ? i.sending : i.receiving) = true;  // (between files: what it did last)
   i.filesLeft = 0;
   bool known = true, sure = true;
   double eta = 0;
